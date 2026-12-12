@@ -113,8 +113,9 @@ impl Host {
         f.call::<bool>(t)
     }
 
-    /// Offer a mouse event to the plugins. Returns whether one consumed it.
-    pub fn dispatch_mouse(&self, m: &MouseEvent) -> LuaResult<bool> {
+    /// Offer a mouse event to the plugins. `clicks` is the rapid-click count
+    /// (1 = single, 2 = double, 3 = triple) for button-down events.
+    pub fn dispatch_mouse(&self, m: &MouseEvent, clicks: u8) -> LuaResult<bool> {
         let t = self.lua.create_table()?;
         let (kind, button) = mouse_kind_name(m.kind);
         t.set("kind", kind)?;
@@ -123,6 +124,7 @@ impl Host {
         }
         t.set("x", m.column as i64)?;
         t.set("y", m.row as i64)?;
+        t.set("clicks", clicks as i64)?;
         t.set("ctrl", m.modifiers.contains(KeyModifiers::CONTROL))?;
         t.set("alt", m.modifiers.contains(KeyModifiers::ALT))?;
         t.set("shift", m.modifiers.contains(KeyModifiers::SHIFT))?;
@@ -268,7 +270,7 @@ mod tests {
             row: 1,
             modifiers: KeyModifiers::empty(),
         };
-        assert!(host.dispatch_mouse(&ev).unwrap());
+        assert!(host.dispatch_mouse(&ev, 1).unwrap());
         let c = core.borrow();
         assert_eq!((c.buffer.row, c.buffer.col), (1, 2));
     }
@@ -314,5 +316,56 @@ mod tests {
         let (ops, _) = host.dispatch_render(20, 5).unwrap();
         assert_eq!(ops[0].text, "4");
         let _ = core;
+    }
+
+    #[test]
+    fn plugin_can_manipulate_selection_and_clipboard() {
+        let (host, core) = host_with(
+            r##"
+            return {
+              on_render = function(canvas)
+                dao.selection.set(0, 1, 0, 4)
+                local sel = dao.selection.range()
+                local copied = dao.copy()
+                dao.selection.select_word(1, 0)
+                canvas:text(0, 0, dao.selection.text() .. "|" .. tostring(sel.start_col)
+                  .. "|" .. tostring(copied) .. "|" .. tostring(dao.clipboard.get()))
+              end,
+            }
+            "##,
+        );
+
+        let (ops, _) = host.dispatch_render(80, 10).unwrap();
+        // Buffer is "hello\nworld": chars 1..4 are "ell", and (1,0) starts "world".
+        assert_eq!(ops[0].text, "world|1|ell|ell", "{}", ops[0].text);
+        let c = core.borrow();
+        assert_eq!(c.selected_text().as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn plugin_can_use_history_and_search() {
+        let (host, core) = host_with(
+            r##"
+            return {
+              on_render = function(canvas)
+                local n = dao.search.find("o")
+                local ok = dao.search.next()
+                local sel = dao.selection.text()
+                local replaced = dao.search.replace_all("o", "0")
+                local undone = dao.history.undo()
+                canvas:text(0, 0, n .. "|" .. tostring(ok) .. "|" .. sel .. "|"
+                  .. replaced .. "|" .. tostring(undone))
+              end,
+            }
+            "##,
+        );
+
+        let (ops, _) = host.dispatch_render(80, 10).unwrap();
+        // "hello\nworld": two "o" matches; next selects the first; replace_all
+        // changes both; undo restores the buffer.
+        assert_eq!(ops[0].text, "2|true|o|2|true", "{}", ops[0].text);
+        let c = core.borrow();
+        assert_eq!(c.buffer.line(0), "hello");
+        assert_eq!(c.buffer.line(1), "world");
     }
 }

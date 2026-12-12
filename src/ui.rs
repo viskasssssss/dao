@@ -12,6 +12,7 @@ use ratatui::Frame;
 
 use crate::core::{Core, Prompt};
 use crate::render::Op;
+use crate::search::{SearchField, SearchMode, SearchState};
 
 const STATUS_BG: Color = Color::Rgb(30, 32, 40);
 const STATUS_FG: Color = Color::Rgb(200, 205, 215);
@@ -44,6 +45,8 @@ pub fn draw(frame: &mut Frame, core: &Core, ops: &[Op], cursor: Option<(u16, u16
     // The command prompt overlays the status line when open.
     if let Some(prompt) = &core.prompt {
         draw_prompt(frame, prompt, status_area);
+    } else if core.search.open {
+        draw_search(frame, &core.search, status_area);
     } else {
         draw_status(frame, core, status_area);
         if let Some((x, y)) = cursor {
@@ -52,6 +55,68 @@ pub fn draw(frame: &mut Frame, core: &Core, ops: &[Op], cursor: Option<(u16, u16
             }
         }
     }
+}
+
+fn draw_search(frame: &mut Frame, search: &SearchState, area: Rect) {
+    let width = area.width as usize;
+    let find_label = "Find: ";
+    let repl_label = "  Replace: ";
+    let query_len = search.query.chars().count();
+    let active_query = search.field == SearchField::Query;
+
+    let label_style = |active: bool| {
+        if active {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(GUTTER_FG)
+        }
+    };
+
+    let mut spans = vec![
+        Span::styled(find_label, label_style(active_query)),
+        Span::styled(search.query.clone(), Style::default().fg(STATUS_FG)),
+    ];
+
+    if search.mode == SearchMode::Replace {
+        let active_repl = search.field == SearchField::Replacement;
+        spans.push(Span::styled(repl_label, label_style(active_repl)));
+        spans.push(Span::styled(
+            search.replacement.clone(),
+            Style::default().fg(STATUS_FG),
+        ));
+    }
+
+    if !search.matches.is_empty() {
+        let count = match search.current {
+            Some(i) => format!("  [{}/{}]", i + 1, search.matches.len()),
+            None => format!("  [{}]", search.matches.len()),
+        };
+        spans.push(Span::styled(count, Style::default().fg(ACCENT)));
+    }
+
+    if let Some(err) = &search.error {
+        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let remaining = width.saturating_sub(used + 2);
+        if remaining > 2 {
+            spans.push(Span::styled("  ", Style::default().fg(STATUS_FG)));
+            spans.push(Span::styled(
+                truncate_to(&format!("⚠ {err}"), remaining),
+                Style::default().fg(DIRTY_FG),
+            ));
+        }
+    }
+
+    let line = Paragraph::new(Line::from(spans)).style(Style::default().bg(STATUS_BG));
+    frame.render_widget(line, area);
+
+    let cursor_x = if search.mode == SearchMode::Replace && search.field == SearchField::Replacement
+    {
+        find_label.chars().count() + query_len + repl_label.chars().count() + search.repl_cursor
+    } else {
+        find_label.chars().count() + search.query_cursor
+    };
+    let cx = area.x + cursor_x.min(width.saturating_sub(1)) as u16;
+    frame.set_cursor_position((cx, area.y));
 }
 
 fn draw_prompt(frame: &mut Frame, prompt: &Prompt, area: Rect) {
@@ -137,6 +202,12 @@ fn draw_status(frame: &mut Frame, core: &Core, area: Rect) {
             right.push(Span::styled("  ", Style::default().fg(STATUS_FG)));
             right_len += text_len + 2;
         }
+    }
+
+    if core.has_selection() {
+        let label = "SEL ";
+        right.push(Span::styled(label, Style::default().fg(ACCENT)));
+        right_len += label.chars().count();
     }
 
     right.push(Span::styled(position, Style::default().fg(STATUS_FG)));

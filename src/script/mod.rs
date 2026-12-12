@@ -219,4 +219,92 @@ mod tests {
         run_ok(&script, &mut core);
         assert_eq!(core.status.as_ref().unwrap().text, "from source");
     }
+
+    #[test]
+    fn select_and_copy_commands() {
+        let mut core = core_with("abcdef");
+        run_ok("select 1 1 1 4\ncopy", &mut core);
+        assert_eq!(core.selected_text().as_deref(), Some("abc"));
+        assert_eq!(core.clipboard.get().as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn select_word_and_line_commands() {
+        let mut core = core_with("foo bar\nbaz");
+        run_ok("select_word 1 5", &mut core);
+        assert_eq!(core.selected_text().as_deref(), Some("bar"));
+        run_ok("select_line 1", &mut core);
+        assert_eq!(core.selected_text().as_deref(), Some("foo bar\n"));
+    }
+
+    #[test]
+    fn select_all_command() {
+        let mut core = core_with("ab\ncd");
+        run_ok("select_all", &mut core);
+        assert_eq!(core.selected_text().as_deref(), Some("ab\ncd"));
+    }
+
+    #[test]
+    fn cut_and_paste_commands() {
+        let mut core = core_with("one\ntwo");
+        run_ok("select 1 1 1 4\ncut", &mut core);
+        assert_eq!(core.buffer.line(0), "");
+        assert_eq!(core.clipboard.get().as_deref(), Some("one"));
+        run_ok("paste", &mut core);
+        assert_eq!(core.buffer.line(0), "one");
+    }
+
+    #[test]
+    fn insert_replaces_selection() {
+        let mut core = core_with("abcdef");
+        run_ok("select 1 2 1 4\ninsert X", &mut core);
+        assert_eq!(core.buffer.line(0), "aXdef");
+        assert!(!core.has_selection());
+    }
+
+    #[test]
+    fn paste_with_empty_clipboard_errors() {
+        let mut core = core_with("");
+        let err = run("paste", &mut core).unwrap_err();
+        assert!(err.message.contains("clipboard"), "{err}");
+    }
+
+    #[test]
+    fn undo_and_redo_commands() {
+        let mut core = core_with("");
+        run_ok("insert hello", &mut core);
+        assert_eq!(core.buffer.line(0), "hello");
+
+        run_ok("undo", &mut core);
+        assert_eq!(core.buffer.line(0), "");
+
+        run_ok("redo", &mut core);
+        assert_eq!(core.buffer.line(0), "hello");
+    }
+
+    #[test]
+    fn find_and_replace_commands() {
+        let mut core = core_with("foo bar foo");
+        run_ok("find foo", &mut core);
+        assert_eq!(core.search.matches.len(), 2);
+        assert_eq!(core.selected_text().as_deref(), Some("foo"));
+
+        run_ok("replace foo baz", &mut core);
+        assert_eq!(core.buffer.line(0), "baz bar baz");
+
+        run_ok("undo", &mut core);
+        assert_eq!(core.buffer.line(0), "foo bar foo");
+    }
+
+    #[test]
+    fn auto_options_are_validated() {
+        let mut core = core_with("");
+        run_ok("set auto_close off", &mut core);
+        assert!(!core.option_bool("auto_close", true));
+        run_ok("set auto_indent off", &mut core);
+        assert!(!core.option_bool("auto_indent", true));
+
+        let err = run("set auto_close maybe", &mut core).unwrap_err();
+        assert!(err.message.contains("auto_close"), "{err}");
+    }
 }

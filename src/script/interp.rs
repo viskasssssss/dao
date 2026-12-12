@@ -5,7 +5,7 @@ use super::{run_depth, ScriptError};
 use crate::buffer::Buffer;
 use crate::core::{Core, Status};
 
-const HELP: &str = "commands: echo set goto insert newline backspace delete open save quit scroll clear source help";
+const HELP: &str = "commands: echo set goto insert newline backspace delete open save quit scroll clear source select select_all select_word select_line clear_selection copy cut paste undo redo find find_next find_prev replace clear_search help";
 
 /// Execute a list of statements. `depth` guards against `source` loops.
 pub fn exec(stmts: &[Stmt], core: &mut Core, depth: usize) -> Result<(), ScriptError> {
@@ -87,8 +87,8 @@ fn dispatch(
             }
             let key = &args[0];
             let value = args[1..].join(" ");
-            if key == "tab_width" {
-                match value.trim().parse::<usize>() {
+            match key.as_str() {
+                "tab_width" => match value.trim().parse::<usize>() {
                     Ok(n) if n >= 1 => {}
                     _ => {
                         return Err(ScriptError::new(
@@ -96,7 +96,17 @@ fn dispatch(
                             "tab_width must be a positive integer",
                         ))
                     }
+                },
+                "auto_indent" | "auto_close" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if !matches!(
+                        normalized.as_str(),
+                        "on" | "off" | "true" | "false" | "1" | "0" | "yes" | "no"
+                    ) {
+                        return Err(ScriptError::new(line, format!("{key} must be on or off")));
+                    }
                 }
+                _ => {}
             }
             core.options.insert(key.clone(), value);
             Ok(())
@@ -112,22 +122,23 @@ fn dispatch(
                 1
             };
             core.set_cursor(row as i64 - 1, col as i64 - 1);
+            core.clear_selection();
             Ok(())
         }
         "insert" => {
-            core.buffer.insert_str(&args.join(" "));
+            core.insert_text(&args.join(" "));
             Ok(())
         }
         "newline" => {
-            core.buffer.insert_newline();
+            core.edit_newline();
             Ok(())
         }
         "backspace" => {
-            core.buffer.backspace();
+            core.edit_backspace();
             Ok(())
         }
         "delete" => {
-            core.buffer.delete();
+            core.edit_delete();
             Ok(())
         }
         "open" => {
@@ -142,6 +153,8 @@ fn dispatch(
                     core.hscroll = 0;
                     core.buffer.row = 0;
                     core.buffer.col = 0;
+                    core.clear_selection();
+                    core.reset_history();
                     core.status = Some(Status {
                         text: format!("Opened {path}"),
                         is_error: false,
@@ -153,6 +166,7 @@ fn dispatch(
         }
         "save" => match core.buffer.save() {
             Ok(()) => {
+                core.mark_saved();
                 core.status = Some(Status {
                     text: "Saved".to_string(),
                     is_error: false,
@@ -182,6 +196,143 @@ fn dispatch(
             let source = std::fs::read_to_string(&path)
                 .map_err(|e| ScriptError::new(line, format!("cannot read '{path}': {e}")))?;
             run_depth(&source, core, depth + 1)
+        }
+        "select" => {
+            if args.len() != 4 {
+                return Err(ScriptError::new(
+                    line,
+                    "usage: select <line> <col> <line> <col>",
+                ));
+            }
+            let r1 = parse_usize(&args[0], line, "line")?;
+            let c1 = parse_usize(&args[1], line, "column")?;
+            let r2 = parse_usize(&args[2], line, "line")?;
+            let c2 = parse_usize(&args[3], line, "column")?;
+            core.set_selection(r1 as i64 - 1, c1 as i64 - 1, r2 as i64 - 1, c2 as i64 - 1);
+            Ok(())
+        }
+        "select_all" => {
+            core.select_all();
+            Ok(())
+        }
+        "select_word" => {
+            if args.len() < 2 {
+                return Err(ScriptError::new(line, "usage: select_word <line> <col>"));
+            }
+            let row = parse_usize(&args[0], line, "line")?;
+            let col = parse_usize(&args[1], line, "column")?;
+            core.select_word(row as i64 - 1, col as i64 - 1);
+            Ok(())
+        }
+        "select_line" => {
+            if args.is_empty() {
+                return Err(ScriptError::new(line, "usage: select_line <line>"));
+            }
+            let row = parse_usize(&args[0], line, "line")?;
+            core.select_line(row as i64 - 1);
+            Ok(())
+        }
+        "clear_selection" => {
+            core.clear_selection();
+            Ok(())
+        }
+        "copy" => {
+            core.copy();
+            core.status = Some(Status {
+                text: "Copied".to_string(),
+                is_error: false,
+            });
+            Ok(())
+        }
+        "cut" => {
+            core.cut();
+            core.status = Some(Status {
+                text: "Cut".to_string(),
+                is_error: false,
+            });
+            Ok(())
+        }
+        "paste" => {
+            if core.paste() {
+                core.status = Some(Status {
+                    text: "Pasted".to_string(),
+                    is_error: false,
+                });
+                Ok(())
+            } else {
+                Err(ScriptError::new(line, "clipboard is empty"))
+            }
+        }
+        "undo" => {
+            let ok = core.undo();
+            core.status = Some(Status {
+                text: if ok { "Undo" } else { "Nothing to undo" }.to_string(),
+                is_error: !ok,
+            });
+            Ok(())
+        }
+        "redo" => {
+            let ok = core.redo();
+            core.status = Some(Status {
+                text: if ok { "Redo" } else { "Nothing to redo" }.to_string(),
+                is_error: !ok,
+            });
+            Ok(())
+        }
+        "find" => {
+            if args.is_empty() {
+                return Err(ScriptError::new(line, "usage: find <query>"));
+            }
+            let query = args.join(" ");
+            core.search_set_query(&query);
+            let count = core.search.matches.len();
+            if count > 0 {
+                core.search_jump_first();
+            }
+            core.status = Some(Status {
+                text: if count == 0 {
+                    format!("No matches for '{query}'")
+                } else {
+                    format!("{count} match(es)")
+                },
+                is_error: count == 0,
+            });
+            Ok(())
+        }
+        "find_next" => {
+            if !core.search_next(false) {
+                core.status = Some(Status {
+                    text: "No matches".to_string(),
+                    is_error: true,
+                });
+            }
+            Ok(())
+        }
+        "find_prev" => {
+            if !core.search_next(true) {
+                core.status = Some(Status {
+                    text: "No matches".to_string(),
+                    is_error: true,
+                });
+            }
+            Ok(())
+        }
+        "replace" => {
+            if args.len() < 2 {
+                return Err(ScriptError::new(line, "usage: replace <find> <replace>"));
+            }
+            let find = args[0].clone();
+            let replacement = args[1..].join(" ");
+            let count = core.search_replace_all(&find, &replacement);
+            core.status = Some(Status {
+                text: format!("Replaced {count}"),
+                is_error: false,
+            });
+            Ok(())
+        }
+        "clear_search" => {
+            core.search_clear();
+            Ok(())
         }
         "help" => {
             core.status = Some(Status {

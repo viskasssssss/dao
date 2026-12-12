@@ -4,10 +4,13 @@
 
 mod app;
 mod buffer;
+mod clipboard;
 mod core;
+mod history;
 mod plugin;
 mod render;
 mod script;
+mod search;
 mod ui;
 
 use std::cell::RefCell;
@@ -18,6 +21,7 @@ use std::rc::Rc;
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -163,6 +167,7 @@ fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
+            PopKeyboardEnhancementFlags,
             LeaveAlternateScreen,
             DisableBracketedPaste,
             DisableMouseCapture
@@ -175,7 +180,8 @@ fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
         stdout,
         EnterAlternateScreen,
         EnableBracketedPaste,
-        EnableMouseCapture
+        EnableMouseCapture,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
 
     let backend = CrosstermBackend::new(stdout);
@@ -186,6 +192,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
+        PopKeyboardEnhancementFlags,
         LeaveAlternateScreen,
         DisableBracketedPaste,
         DisableMouseCapture
@@ -220,14 +227,26 @@ fn print_usage() {
          Arrows / Home / End / PgUp / PgDn   Move the cursor\n  \
          Enter                                New line\n  \
          Backspace / Delete                   Delete text\n  \
+         Ctrl+Z / Ctrl+Y                      Undo / redo\n  \
+         Ctrl+A                               Select all\n  \
+         Ctrl+C / Ctrl+X / Ctrl+V             Copy / cut / paste\n  \
+         Ctrl+F / Ctrl+H                      Find / replace\n  \
          Ctrl+P / Alt+X                       DScript command prompt\n  \
          Ctrl+S                               Save\n  \
          Ctrl+Q                               Quit\n\n\
+         Find / replace:\n  \
+         Enter / Shift+Enter                  Next / previous match\n  \
+         Tab                                  Switch to the replacement field\n  \
+         Esc                                  Close\n\n\
          Mouse:\n  \
          Click                                Place the cursor\n  \
+         Drag                                 Select text\n  \
+         Double / triple click                Select word / line\n  \
          Scroll wheel                         Scroll the view\n\n\
          DScript:\n  \
-         ~/.daorc runs automatically at startup; plugins can call dao.ds.run()\n\n\
+         ~/.daorc runs automatically at startup; plugins can call dao.ds.run()\n  \
+         auto_indent and auto_close are on by default:\n  \
+         set auto_indent off    set auto_close off\n\n\
          Plugins:\n  \
          Luau plugins load from ./plugins and $XDG_CONFIG_HOME/dao/plugins\n",
         env!("CARGO_PKG_VERSION")

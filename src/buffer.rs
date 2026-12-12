@@ -87,6 +87,30 @@ impl Buffer {
         self.lines.get(index).map(String::as_str).unwrap_or("")
     }
 
+    /// All lines, for read-only consumers such as search.
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    /// Clone the current lines (used for undo snapshots).
+    pub fn snapshot_lines(&self) -> Vec<String> {
+        self.lines.clone()
+    }
+
+    /// Replace all lines (used when restoring an undo snapshot).
+    pub fn restore_lines(&mut self, lines: Vec<String>) {
+        self.lines = if lines.is_empty() {
+            vec![String::new()]
+        } else {
+            lines
+        };
+    }
+
+    /// The character at `(row, col)`, if it exists.
+    pub fn char_at(&self, row: usize, col: usize) -> Option<char> {
+        self.lines.get(row).and_then(|line| line.chars().nth(col))
+    }
+
     /// Number of characters (not bytes) on a line, or 0 if out of range.
     pub fn line_len(&self, index: usize) -> usize {
         self.lines
@@ -191,8 +215,35 @@ impl Buffer {
         }
     }
 
-    // --- Cursor movement -------------------------------------------------
+    /// Delete a half-open character range `[start, end)` across lines.
+    ///
+    /// Used for selection deletion. Both endpoints are `(row, col)` pairs in
+    /// character columns.
+    pub fn delete_range(&mut self, start: (usize, usize), end: (usize, usize)) {
+        let (r1, c1) = start;
+        let (r2, c2) = end;
+        if r1 >= self.lines.len() || r2 >= self.lines.len() || r1 > r2 {
+            return;
+        }
 
+        if r1 == r2 {
+            let line = &mut self.lines[r1];
+            let s = char_to_byte(line, c1);
+            let e = char_to_byte(line, c2);
+            if s < e {
+                line.replace_range(s..e, "");
+            }
+        } else {
+            let prefix: String = self.lines[r1].chars().take(c1).collect();
+            let suffix: String = self.lines[r2].chars().skip(c2).collect();
+            let joined = format!("{prefix}{suffix}");
+            self.lines.drain(r1 + 1..=r2);
+            self.lines[r1] = joined;
+        }
+        self.dirty = true;
+    }
+
+    // --- Cursor movement -------------------------------------------------
     pub fn move_left(&mut self) {
         if self.col > 0 {
             self.col -= 1;

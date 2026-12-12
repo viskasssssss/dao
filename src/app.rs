@@ -3,17 +3,19 @@
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use ratatui::backend::Backend;
 use ratatui::Terminal;
 
-use crate::core::{Core, Prompt};
+use crate::core::{Core, Prompt, Status};
 use crate::plugin::Host;
 use crate::render::Op;
+use crate::search::SearchMode;
 use crate::ui;
 
 /// Top-level editor state. The document lives in [`Core`], which is shared with
@@ -25,6 +27,8 @@ pub struct App {
     ops: Vec<Op>,
     /// Cursor position requested by plugins for the current frame.
     cursor: Option<(u16, u16)>,
+    /// Last left click: (time, column, row, count) for double/triple click.
+    last_click: Option<(Instant, u16, u16, u8)>,
 }
 
 impl App {
@@ -34,6 +38,7 @@ impl App {
             host,
             ops: Vec::new(),
             cursor: None,
+            last_click: None,
         }
     }
 
@@ -87,8 +92,26 @@ impl App {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             Event::Mouse(m) => self.handle_mouse(m),
             Event::Paste(text) => {
-                self.core.borrow_mut().buffer.insert_str(&text);
-                self.core.borrow_mut().ensure_cursor_visible();
+                if self.core.borrow().prompt.is_some() {
+                    if let Some(p) = self.core.borrow_mut().prompt.as_mut() {
+                        for c in text.chars() {
+                            if c != '\n' && c != '\r' {
+                                p.insert_char(c);
+                            }
+                        }
+                    }
+                } else if self.core.borrow().search.open {
+                    let mut core = self.core.borrow_mut();
+                    for c in text.chars() {
+                        if c != '\n' && c != '\r' {
+                            core.search_insert_char(c);
+                        }
+                    }
+                } else {
+                    let mut core = self.core.borrow_mut();
+                    core.insert_text(&text);
+                    core.ensure_cursor_visible();
+                }
             }
             _ => {}
         }
@@ -102,13 +125,28 @@ impl App {
             return;
         }
 
+        // The search prompt owns the keyboard while it is open.
+        if self.core.borrow().search.open {
+            self.handle_search_key(key);
+            return;
+        }
+
         // Ctrl+P / Alt+X open the DScript command prompt.
         if is_command_prompt_key(&key) {
             self.core.borrow_mut().prompt = Some(Prompt::new());
             return;
         }
 
+        // Alt+H is a fallback for Ctrl+H on terminals that send it as Backspace.
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H'))
+        {
+            self.core.borrow_mut().search_open(SearchMode::Replace);
+            return;
+        }
+
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let is_quit = ctrl && matches!(key.code, KeyCode::Char('q'));
 
         // Any key other than the quit sequence disarms a pending quit.
@@ -124,6 +162,85 @@ impl App {
         if ctrl && matches!(key.code, KeyCode::Char('s')) {
             self.core.borrow_mut().handle_save();
             return;
+        }
+
+        // Clipboard, select-all, history, and search.
+        if ctrl {
+            if let KeyCode::Char(c) = key.code {
+                match c.to_ascii_lowercase() {
+                    'a' => {
+                        self.core.borrow_mut().select_all();
+                        return;
+                    }
+                    'c' => {
+                        let mut core = self.core.borrow_mut();
+                        core.copy();
+                        core.status = Some(Status {
+                            text: "Copied".to_string(),
+                            is_error: false,
+                        });
+                        return;
+                    }
+                    'x' => {
+                        let mut core = self.core.borrow_mut();
+                        core.cut();
+                        core.status = Some(Status {
+                            text: "Cut".to_string(),
+                            is_error: false,
+                        });
+                        return;
+                    }
+                    'v' => {
+                        let mut core = self.core.borrow_mut();
+                        let ok = core.paste();
+                        core.status = Some(Status {
+                            text: if ok {
+                                "Pasted".to_string()
+                            } else {
+                                "Clipboard is empty".to_string()
+                            },
+                            is_error: !ok,
+                        });
+                        return;
+                    }
+                    'z' => {
+                        let mut core = self.core.borrow_mut();
+                        let ok = if shift { core.redo() } else { core.undo() };
+                        core.status = Some(Status {
+                            text: if ok {
+                                if shift { "Redo" } else { "Undo" }.to_string()
+                            } else {
+                                if shift {
+                                    "Nothing to redo"
+                                } else {
+                                    "Nothing to undo"
+                                }
+                                .to_string()
+                            },
+                            is_error: !ok,
+                        });
+                        return;
+                    }
+                    'y' => {
+                        let mut core = self.core.borrow_mut();
+                        let ok = core.redo();
+                        core.status = Some(Status {
+                            text: if ok { "Redo" } else { "Nothing to redo" }.to_string(),
+                            is_error: !ok,
+                        });
+                        return;
+                    }
+                    'f' => {
+                        self.core.borrow_mut().search_open(SearchMode::Find);
+                        return;
+                    }
+                    'h' => {
+                        self.core.borrow_mut().search_open(SearchMode::Replace);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // Plugins get first refusal on every other key.
@@ -148,6 +265,9 @@ impl App {
                 self.core.borrow_mut().prompt = None;
             }
             KeyCode::Enter => self.run_prompt(),
+            KeyCode::Char('c') if ctrl => {
+                self.core.borrow_mut().prompt = None;
+            }
             KeyCode::Char('u') if ctrl => {
                 if let Some(p) = self.core.borrow_mut().prompt.as_mut() {
                     p.clear();
@@ -196,6 +316,64 @@ impl App {
         }
     }
 
+    /// Handle a key while the find/replace prompt is open.
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        match key.code {
+            KeyCode::Esc => self.core.borrow_mut().search_close(),
+            KeyCode::Enter => {
+                let mut core = self.core.borrow_mut();
+                if shift {
+                    core.search_next(true);
+                } else {
+                    core.search_accept();
+                }
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.core.borrow_mut().search_next(false);
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.core.borrow_mut().search_next(true);
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.core.borrow_mut().search_clear_field();
+            }
+            KeyCode::Tab => {
+                self.core.borrow_mut().search_toggle_field();
+            }
+            KeyCode::Backspace => {
+                self.core.borrow_mut().search_backspace();
+            }
+            KeyCode::Delete => {
+                self.core.borrow_mut().search_delete();
+            }
+            KeyCode::Left => {
+                self.core.borrow_mut().search_left();
+            }
+            KeyCode::Right => {
+                self.core.borrow_mut().search_right();
+            }
+            KeyCode::Home => {
+                self.core.borrow_mut().search_home();
+            }
+            KeyCode::End => {
+                self.core.borrow_mut().search_end();
+            }
+            KeyCode::Up => {
+                self.core.borrow_mut().search_next(true);
+            }
+            KeyCode::Down => {
+                self.core.borrow_mut().search_next(false);
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.core.borrow_mut().search_insert_char(c);
+            }
+            _ => {}
+        }
+    }
+
     /// Execute the current prompt text as DScript.
     fn run_prompt(&mut self) {
         let source = {
@@ -228,22 +406,47 @@ impl App {
     }
 
     fn handle_mouse(&mut self, m: MouseEvent) {
-        // The prompt overlays the status line; ignore mouse while it's open.
-        if self.core.borrow().prompt.is_some() {
+        // Prompts overlay the status line; ignore mouse while one is open.
+        if self.core.borrow().prompt.is_some() || self.core.borrow().search.open {
             return;
         }
-        let handled = match self.host.dispatch_mouse(&m) {
+
+        // Count rapid left clicks so plugins can implement double/triple click.
+        let clicks = if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.register_click(m.column, m.row)
+        } else {
+            0
+        };
+
+        let handled = match self.host.dispatch_mouse(&m, clicks) {
             Ok(h) => h,
             Err(e) => {
                 log_error("mouse", &e);
                 false
             }
         };
-        // A click may move the cursor; keep it on screen. Wheel scrolling must
-        // not be undone, so only re-clamp after a button press.
-        if handled && matches!(m.kind, MouseEventKind::Down(_)) {
+        // A click or drag may move the cursor; keep it on screen. Wheel
+        // scrolling must not be undone, so only re-clamp on button events.
+        if handled && matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)) {
             self.core.borrow_mut().ensure_cursor_visible();
         }
+    }
+
+    /// Track consecutive left clicks at (roughly) the same cell.
+    fn register_click(&mut self, column: u16, row: u16) -> u8 {
+        let now = Instant::now();
+        let count = match self.last_click {
+            Some((time, last_col, last_row, n))
+                if now.duration_since(time) <= Duration::from_millis(400)
+                    && last_row == row
+                    && last_col.abs_diff(column) <= 1 =>
+            {
+                (n % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, column, row, count));
+        count
     }
 }
 

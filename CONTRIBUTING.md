@@ -33,7 +33,10 @@ cargo build --release
 | Path | What lives here |
 | --- | --- |
 | `src/buffer.rs` | Document model and edit operations |
-| `src/core.rs` | Cursor, view state, prompt, options, default editing |
+| `src/core.rs` | Cursor, view, selection, prompt, options, default editing |
+| `src/history.rs` | Undo/redo with word/pause coalescing |
+| `src/search.rs` | Find & replace state and matching |
+| `src/clipboard.rs` | System clipboard with an in-process fallback |
 | `src/app.rs` | Event loop and input routing |
 | `src/script/` | DScript lexer, parser, and interpreter |
 | `src/plugin/` | Luau VM, dispatch, and the `dao` API |
@@ -57,6 +60,10 @@ See `examples/plugins/hello.luau` for a complete example. Plugins can:
 - draw with `canvas:text(...)` and place the cursor with `canvas:set_cursor(...)`
 - read the buffer through `dao.buffer.*`
 - handle input with `on_key` / `on_mouse` (return `true` to consume)
+- read or change the selection through `dao.selection.*`
+- read/write the clipboard with `dao.clipboard.*` or `dao.copy/cut/paste`
+- undo/redo with `dao.history.*`
+- search and replace with `dao.search.*`
 - run DScript with `dao.ds.run(source)` and inspect the returned error
 
 Plugin errors are logged to `$DAO_LOG` (default: the system temp dir) rather

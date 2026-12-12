@@ -206,6 +206,273 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
     }
     dao.set("status", status)?;
 
+    // --- dao.selection ---------------------------------------------------
+    let selection = lua.create_table()?;
+    {
+        let c = core.clone();
+        selection.set(
+            "range",
+            lua.create_function(move |lua, ()| -> LuaResult<Option<Table>> {
+                let c = c.borrow();
+                match c.selection_range() {
+                    Some(((r1, c1), (r2, c2))) => {
+                        let t = lua.create_table()?;
+                        t.set("start_row", r1 as i64)?;
+                        t.set("start_col", c1 as i64)?;
+                        t.set("end_row", r2 as i64)?;
+                        t.set("end_col", c2 as i64)?;
+                        Ok(Some(t))
+                    }
+                    None => Ok(None),
+                }
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "anchor",
+            lua.create_function(move |_, ()| {
+                let c = c.borrow();
+                match c.selection {
+                    Some(s) => Ok((Some(s.anchor_row as i64), Some(s.anchor_col as i64))),
+                    None => Ok((None, None)),
+                }
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "set_anchor",
+            lua.create_function(move |_, (row, col): (i64, i64)| {
+                c.borrow_mut().set_anchor(row, col);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "set",
+            lua.create_function(move |_, (sr, sc, er, ec): (i64, i64, i64, i64)| {
+                c.borrow_mut().set_selection(sr, sc, er, ec);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "clear",
+            lua.create_function(move |_, ()| {
+                c.borrow_mut().clear_selection();
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "has",
+            lua.create_function(move |_, ()| Ok(c.borrow().has_selection()))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "text",
+            lua.create_function(move |_, ()| Ok(c.borrow().selected_text()))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "select_word",
+            lua.create_function(move |_, (row, col): (i64, i64)| {
+                c.borrow_mut().select_word(row, col);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "select_line",
+            lua.create_function(move |_, row: i64| {
+                c.borrow_mut().select_line(row);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        selection.set(
+            "select_all",
+            lua.create_function(move |_, ()| {
+                c.borrow_mut().select_all();
+                Ok(())
+            })?,
+        )?;
+    }
+    dao.set("selection", selection)?;
+
+    // --- dao.clipboard ---------------------------------------------------
+    let clipboard = lua.create_table()?;
+    {
+        let c = core.clone();
+        clipboard.set(
+            "get",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().clipboard.get()))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        clipboard.set(
+            "set",
+            lua.create_function(move |_, text: String| {
+                c.borrow_mut().clipboard.set(&text);
+                Ok(())
+            })?,
+        )?;
+    }
+    dao.set("clipboard", clipboard)?;
+
+    // Convenience: copy/cut/paste operate on the current selection (or line).
+    {
+        let c = core.clone();
+        dao.set(
+            "copy",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().copy()))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        dao.set(
+            "cut",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().cut()))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        dao.set(
+            "paste",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().paste()))?,
+        )?;
+    }
+
+    // --- dao.history -----------------------------------------------------
+    let history = lua.create_table()?;
+    {
+        let c = core.clone();
+        history.set(
+            "undo",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().undo()))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        history.set(
+            "redo",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().redo()))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        history.set(
+            "can_undo",
+            lua.create_function(move |_, ()| Ok(c.borrow().can_undo()))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        history.set(
+            "can_redo",
+            lua.create_function(move |_, ()| Ok(c.borrow().can_redo()))?,
+        )?;
+    }
+    dao.set("history", history)?;
+
+    // --- dao.search ------------------------------------------------------
+    let search = lua.create_table()?;
+    {
+        let c = core.clone();
+        search.set(
+            "find",
+            lua.create_function(move |_, query: String| {
+                let mut core = c.borrow_mut();
+                core.search_set_query(&query);
+                Ok(core.search.matches.len() as i64)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        search.set(
+            "clear",
+            lua.create_function(move |_, ()| {
+                c.borrow_mut().search_clear();
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        search.set(
+            "next",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().search_next(false)))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        search.set(
+            "prev",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().search_next(true)))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        search.set(
+            "matches",
+            lua.create_function(move |lua, ()| {
+                let c = c.borrow();
+                let arr = lua.create_table()?;
+                for (i, m) in c.search.matches.iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("row", m.row as i64)?;
+                    t.set("col", m.col as i64)?;
+                    t.set("len", m.len as i64)?;
+                    arr.set(i + 1, t)?;
+                }
+                Ok(arr)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        search.set(
+            "current",
+            lua.create_function(move |_, ()| Ok(c.borrow().search.current.map(|i| i as i64)))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        search.set(
+            "replace_all",
+            lua.create_function(move |_, (find, replace): (String, String)| {
+                Ok(c.borrow_mut().search_replace_all(&find, &replace) as i64)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        search.set(
+            "replace_current",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().search_replace_current()))?,
+        )?;
+    }
+    dao.set("search", search)?;
+
     // --- dao.options -----------------------------------------------------
     let options = lua.create_table()?;
     {

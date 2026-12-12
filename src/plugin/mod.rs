@@ -1,0 +1,318 @@
+//! The Luau plugin host.
+//!
+//! Dao loads a set of Luau plugins at startup. Each plugin is a chunk that
+//! returns a table with optional lifecycle hooks:
+//!
+//! | Hook | Signature | Purpose |
+//! | --- | --- | --- |
+//! | `on_load()` | `function()` | Called once after registration. |
+//! | `on_render(canvas)` | `function(canvas)` | Draw each frame. |
+//! | `on_key(key)` | `function(key) -> boolean` | Handle a key press; return `true` to consume it. |
+//! | `on_mouse(mouse)` | `function(mouse) -> boolean` | Handle a mouse event; return `true` to consume it. |
+//!
+//! Plugins are dispatched in reverse registration order for input (later
+//! plugins get first chance) and in registration order for rendering (earlier
+//! plugins draw first). The host itself only brokers these calls; all drawing
+//! and input behaviour lives in plugins.
+
+pub mod api;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use mlua::{Function, Lua, Result as LuaResult, Value};
+
+use crate::core::Core;
+use crate::render::Op;
+
+/// Luau code that keeps the plugin list and dispatches hooks. Kept tiny and
+/// separate from the Rust side so the dispatch policy is easy to read and change.
+const BOOTSTRAP: &str = r#"
+local plugins = {}
+
+function __dao_register(p)
+  if type(p) ~= "table" then
+    error("plugin must return a table, got " .. type(p), 2)
+  end
+  table.insert(plugins, p)
+  if p.on_load then p.on_load() end
+end
+
+function __dao_render(canvas)
+  for _, p in ipairs(plugins) do
+    if p.on_render then p.on_render(canvas) end
+  end
+end
+
+function __dao_key(key)
+  for i = #plugins, 1, -1 do
+    local p = plugins[i]
+    if p.on_key and p.on_key(key) then return true end
+  end
+  return false
+end
+
+function __dao_mouse(mouse)
+  for i = #plugins, 1, -1 do
+    local p = plugins[i]
+    if p.on_mouse and p.on_mouse(mouse) then return true end
+  end
+  return false
+end
+"#;
+
+/// Owns the Luau VM and the registered plugins.
+pub struct Host {
+    lua: Lua,
+}
+
+impl Host {
+    /// Create the VM, install the `dao` API, and load the dispatch bootstrap.
+    pub fn new(core: Rc<RefCell<Core>>) -> LuaResult<Self> {
+        let lua = Lua::new();
+        api::install(&lua, core)?;
+        lua.load(BOOTSTRAP).set_name("@dao/bootstrap").exec()?;
+        Ok(Host { lua })
+    }
+
+    /// Load a plugin from source. The chunk must `return` a plugin table.
+    pub fn load_plugin(&self, name: &str, source: &str) -> LuaResult<()> {
+        let value: Value = self.lua.load(source).set_name(format!("@{name}")).eval()?;
+        let register: Function = self.lua.globals().get("__dao_register")?;
+        register.call::<()>(value)
+    }
+
+    /// Run every plugin's `on_render` and collect the resulting draw ops and
+    /// cursor position.
+    pub fn dispatch_render(
+        &self,
+        width: u16,
+        height: u16,
+    ) -> LuaResult<(Vec<Op>, Option<(u16, u16)>)> {
+        let canvas = self.lua.create_userdata(api::Canvas::new(width, height))?;
+        let render: Function = self.lua.globals().get("__dao_render")?;
+        render.call::<()>(canvas.clone())?;
+        let c = canvas.borrow::<api::Canvas>()?;
+        Ok((c.ops.clone(), c.cursor))
+    }
+
+    /// Offer a key press to the plugins. Returns whether one consumed it.
+    pub fn dispatch_key(&self, key: &KeyEvent) -> LuaResult<bool> {
+        let t = self.lua.create_table()?;
+        let (code, ch) = key_code_name(key.code);
+        t.set("code", code)?;
+        if let Some(c) = ch {
+            t.set("char", c.to_string())?;
+        }
+        t.set("ctrl", key.modifiers.contains(KeyModifiers::CONTROL))?;
+        t.set("alt", key.modifiers.contains(KeyModifiers::ALT))?;
+        t.set("shift", key.modifiers.contains(KeyModifiers::SHIFT))?;
+
+        let f: Function = self.lua.globals().get("__dao_key")?;
+        f.call::<bool>(t)
+    }
+
+    /// Offer a mouse event to the plugins. Returns whether one consumed it.
+    pub fn dispatch_mouse(&self, m: &MouseEvent) -> LuaResult<bool> {
+        let t = self.lua.create_table()?;
+        let (kind, button) = mouse_kind_name(m.kind);
+        t.set("kind", kind)?;
+        if let Some(b) = button {
+            t.set("button", b)?;
+        }
+        t.set("x", m.column as i64)?;
+        t.set("y", m.row as i64)?;
+        t.set("ctrl", m.modifiers.contains(KeyModifiers::CONTROL))?;
+        t.set("alt", m.modifiers.contains(KeyModifiers::ALT))?;
+        t.set("shift", m.modifiers.contains(KeyModifiers::SHIFT))?;
+
+        let f: Function = self.lua.globals().get("__dao_mouse")?;
+        f.call::<bool>(t)
+    }
+}
+
+fn key_code_name(code: KeyCode) -> (&'static str, Option<char>) {
+    match code {
+        KeyCode::Char(c) => ("char", Some(c)),
+        KeyCode::Enter => ("enter", None),
+        KeyCode::Backspace => ("backspace", None),
+        KeyCode::Delete => ("delete", None),
+        KeyCode::Left => ("left", None),
+        KeyCode::Right => ("right", None),
+        KeyCode::Up => ("up", None),
+        KeyCode::Down => ("down", None),
+        KeyCode::Home => ("home", None),
+        KeyCode::End => ("end", None),
+        KeyCode::PageUp => ("pageup", None),
+        KeyCode::PageDown => ("pagedown", None),
+        KeyCode::Tab => ("tab", None),
+        KeyCode::BackTab => ("backtab", None),
+        KeyCode::Esc => ("esc", None),
+        KeyCode::Insert => ("insert", None),
+        _ => ("other", None),
+    }
+}
+
+fn mouse_kind_name(kind: MouseEventKind) -> (&'static str, Option<&'static str>) {
+    match kind {
+        MouseEventKind::Down(b) => ("down", Some(button_name(b))),
+        MouseEventKind::Up(b) => ("up", Some(button_name(b))),
+        MouseEventKind::Drag(b) => ("drag", Some(button_name(b))),
+        MouseEventKind::Moved => ("moved", None),
+        MouseEventKind::ScrollUp => ("scroll_up", None),
+        MouseEventKind::ScrollDown => ("scroll_down", None),
+        MouseEventKind::ScrollLeft => ("scroll_left", None),
+        MouseEventKind::ScrollRight => ("scroll_right", None),
+    }
+}
+
+fn button_name(b: MouseButton) -> &'static str {
+    match b {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::Buffer;
+
+    fn host_with(source: &str) -> (Host, Rc<RefCell<Core>>) {
+        let mut buffer = Buffer::empty();
+        buffer.insert_str("hello\nworld");
+        let core = Rc::new(RefCell::new(Core::new(buffer)));
+        let host = Host::new(core.clone()).unwrap();
+        host.load_plugin("test.luau", source).unwrap();
+        (host, core)
+    }
+
+    #[test]
+    fn plugin_can_read_buffer_and_draw() {
+        let (host, _core) = host_with(
+            r##"
+            return {
+              on_render = function(canvas)
+                canvas:text(1, 2, dao.buffer.line(0), { fg = "#ff0000" })
+              end,
+            }
+            "##,
+        );
+
+        let (ops, cursor) = host.dispatch_render(20, 10).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].text, "hello");
+        assert_eq!((ops[0].x, ops[0].y), (1, 2));
+        assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn plugin_can_move_cursor() {
+        let (host, core) = host_with(
+            r#"
+            return {
+              on_render = function(canvas)
+                dao.set_cursor(1, 3)
+                canvas:set_cursor(5, 5)
+              end,
+            }
+            "#,
+        );
+
+        let (_ops, cursor) = host.dispatch_render(20, 10).unwrap();
+        assert_eq!(cursor, Some((5, 5)));
+        let c = core.borrow();
+        assert_eq!((c.buffer.row, c.buffer.col), (1, 3));
+    }
+
+    #[test]
+    fn plugin_can_consume_keys() {
+        let (host, _core) = host_with(
+            r#"
+            return {
+              on_key = function(k)
+                if k.code == "char" and k.char == "x" then return true end
+                return false
+              end,
+            }
+            "#,
+        );
+
+        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty());
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty());
+        assert!(host.dispatch_key(&x).unwrap());
+        assert!(!host.dispatch_key(&y).unwrap());
+    }
+
+    #[test]
+    fn plugin_receives_mouse_events() {
+        let (host, core) = host_with(
+            r#"
+            return {
+              on_mouse = function(m)
+                if m.kind == "down" and m.button == "left" then
+                  dao.set_cursor(m.y, m.x)
+                  return true
+                end
+                return false
+              end,
+            }
+            "#,
+        );
+
+        let ev = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 1,
+            modifiers: KeyModifiers::empty(),
+        };
+        assert!(host.dispatch_mouse(&ev).unwrap());
+        let c = core.borrow();
+        assert_eq!((c.buffer.row, c.buffer.col), (1, 2));
+    }
+
+    #[test]
+    fn plugin_can_run_dscript_and_see_errors() {
+        let (host, core) = host_with(
+            r##"
+            return {
+              on_render = function(canvas)
+                local ok = dao.ds.run("goto 2 2")
+                local ok2, err = dao.ds.run("bogus")
+                canvas:text(0, 0, tostring(ok) .. "|" .. tostring(ok2) .. "|" .. tostring(err))
+              end,
+            }
+            "##,
+        );
+
+        let (ops, _) = host.dispatch_render(60, 10).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].text.starts_with("true|false|"), "{}", ops[0].text);
+        assert!(
+            ops[0].text.contains("unknown command 'bogus'"),
+            "{}",
+            ops[0].text
+        );
+
+        let c = core.borrow();
+        assert_eq!((c.buffer.row, c.buffer.col), (1, 1));
+    }
+
+    #[test]
+    fn plugin_can_read_options() {
+        let (host, core) = host_with(
+            r##"
+            return {
+              on_render = function(canvas)
+                canvas:text(0, 0, tostring(dao.options.get("tab_width")))
+              end,
+            }
+            "##,
+        );
+        let (ops, _) = host.dispatch_render(20, 5).unwrap();
+        assert_eq!(ops[0].text, "4");
+        let _ = core;
+    }
+}

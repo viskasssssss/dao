@@ -1,0 +1,93 @@
+# Contributing to Dao
+
+Thanks for your interest in Dao! This is a small, focused project, and
+contributions of all sizes are welcome — bug reports, docs, plugins, and code.
+
+By taking part you agree to be respectful and constructive in all interactions.
+
+## Prerequisites
+
+- A stable [Rust](https://rustup.rs) toolchain
+- A C++ compiler (Luau is built from source via `mlua`)
+
+## Getting started
+
+```sh
+git clone https://github.com/viskasssssss/dao.git
+cd dao
+cargo build
+cargo test
+cargo run -- main.py
+```
+
+Before opening a pull request, make sure these pass:
+
+```sh
+cargo fmt --check
+cargo test
+cargo build --release
+```
+
+## Project layout
+
+| Path | What lives here |
+| --- | --- |
+| `src/buffer.rs` | Document model and edit operations |
+| `src/core.rs` | Cursor, view state, prompt, options, default editing |
+| `src/app.rs` | Event loop and input routing |
+| `src/script/` | DScript lexer, parser, and interpreter |
+| `src/plugin/` | Luau VM, dispatch, and the `dao` API |
+| `src/ui.rs` | Draws plugin output plus the status line / prompt |
+| `src/plugins/` | Built-in Luau plugins (code rendering) |
+| `examples/` | Example plugins and a sample `~/.daorc` |
+
+## Adding a DScript command
+
+1. Add a match arm in `src/script/interp.rs` (`dispatch`).
+2. Return a `ScriptError` with the statement's `line` on invalid input.
+3. Add a unit test in `src/script/mod.rs` covering success and failure.
+4. Update the command list in the README and the `help` text.
+
+Keep commands small and predictable. Prefer clear errors over silent no-ops.
+
+## Writing a plugin
+
+See `examples/plugins/hello.luau` for a complete example. Plugins can:
+
+- draw with `canvas:text(...)` and place the cursor with `canvas:set_cursor(...)`
+- read the buffer through `dao.buffer.*`
+- handle input with `on_key` / `on_mouse` (return `true` to consume)
+- run DScript with `dao.ds.run(source)` and inspect the returned error
+
+Plugin errors are logged to `$DAO_LOG` (default: the system temp dir) rather
+than printed to the terminal.
+
+## Coding guidelines
+
+- Run `cargo fmt` and keep the build free of warnings.
+- Add tests for behaviour changes; the test suite is fast.
+- Keep pull requests focused — one logical change per PR.
+- Document public items and non-obvious logic with brief comments.
+- Match the existing style: small modules, clear names, no unnecessary
+  dependencies.
+
+## Pull requests
+
+1. Fork the repo and create a branch (`feat/...`, `fix/...`, `docs/...`).
+2. Make your change, add tests, and run the checks above.
+3. Describe the change and link any related issue.
+4. Be responsive to review feedback.
+
+## Reporting bugs
+
+Open an issue with:
+
+- Dao version (`dao --version`) and your OS/terminal
+- Steps to reproduce
+- Expected vs. actual behaviour
+- Relevant log output (`DAO_LOG=/tmp/dao.log`)
+
+## License
+
+By contributing, you agree that your contributions are licensed under the
+[MIT License](LICENSE).

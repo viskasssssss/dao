@@ -1,0 +1,12 @@
+# Example Dao startup script (~/.daorc).
+# Copy this to ~/.daorc and edit to taste.
+
+# Use two spaces when pressing Tab.
+set tab_width 2
+
+# Variables are available later in the command prompt (Ctrl+P / Alt+X).
+let notes = "~/notes"
+let project = "~/src/app"
+
+# Show a friendly message on startup.
+echo "Dao ready — Ctrl+P for commands"

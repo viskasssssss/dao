@@ -210,6 +210,12 @@ fn draw_status(frame: &mut Frame, core: &Core, area: Rect) {
         right_len += label.chars().count();
     }
 
+    if core.cursor_count() > 1 {
+        let label = format!("{} cur ", core.cursor_count());
+        right_len += label.chars().count();
+        right.push(Span::styled(label, Style::default().fg(ACCENT)));
+    }
+
     right.push(Span::styled(position, Style::default().fg(STATUS_FG)));
 
     let hint = "│ Ctrl+P cmd  Ctrl+S save  Ctrl+Q quit ";

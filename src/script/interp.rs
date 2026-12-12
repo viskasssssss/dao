@@ -5,7 +5,7 @@ use super::{run_depth, ScriptError};
 use crate::buffer::Buffer;
 use crate::core::{Core, Status};
 
-const HELP: &str = "commands: echo set goto insert newline backspace delete open save quit scroll clear source select select_all select_word select_line clear_selection copy cut paste undo redo find find_next find_prev replace clear_search help";
+const HELP: &str = "commands: echo set goto insert newline backspace delete open save quit scroll clear source select select_all select_word select_line clear_selection copy cut paste undo redo find find_next find_prev replace clear_search cursor_add cursor_next cursor_clear duplicate_line move_line_up move_line_down fold_toggle help";
 
 /// Execute a list of statements. `depth` guards against `source` loops.
 pub fn exec(stmts: &[Stmt], core: &mut Core, depth: usize) -> Result<(), ScriptError> {
@@ -97,7 +97,7 @@ fn dispatch(
                         ))
                     }
                 },
-                "auto_indent" | "auto_close" => {
+                "auto_indent" | "auto_close" | "folding" => {
                     let normalized = value.trim().to_ascii_lowercase();
                     if !matches!(
                         normalized.as_str(),
@@ -108,7 +108,7 @@ fn dispatch(
                 }
                 _ => {}
             }
-            core.options.insert(key.clone(), value);
+            core.set_option(key, &value);
             Ok(())
         }
         "goto" => {
@@ -151,9 +151,8 @@ fn dispatch(
                     core.buffer = buffer;
                     core.scroll = 0;
                     core.hscroll = 0;
-                    core.buffer.row = 0;
-                    core.buffer.col = 0;
-                    core.clear_selection();
+                    core.set_cursor(0, 0);
+                    core.invalidate_folds();
                     core.reset_history();
                     core.status = Some(Status {
                         text: format!("Opened {path}"),
@@ -184,8 +183,7 @@ fn dispatch(
                 return Err(ScriptError::new(line, "usage: scroll <line>"));
             }
             let row = parse_usize(&args[0], line, "line")?;
-            let max = core.buffer.line_count().saturating_sub(1);
-            core.scroll = row.saturating_sub(1).min(max);
+            core.scroll_to_buffer_row(row.saturating_sub(1));
             Ok(())
         }
         "source" => {
@@ -332,6 +330,73 @@ fn dispatch(
         }
         "clear_search" => {
             core.search_clear();
+            Ok(())
+        }
+        "cursor_add" => {
+            if args.len() < 2 {
+                return Err(ScriptError::new(line, "usage: cursor_add <line> <col>"));
+            }
+            let row = parse_usize(&args[0], line, "line")?;
+            let col = parse_usize(&args[1], line, "column")?;
+            core.add_cursor(row as i64 - 1, col as i64 - 1);
+            core.status = Some(Status {
+                text: format!("{} cursors", core.cursor_count()),
+                is_error: false,
+            });
+            Ok(())
+        }
+        "cursor_next" => {
+            let ok = core.select_next_occurrence();
+            core.status = Some(Status {
+                text: if ok {
+                    format!("{} cursors", core.cursor_count())
+                } else {
+                    "No more matches".to_string()
+                },
+                is_error: !ok,
+            });
+            Ok(())
+        }
+        "cursor_clear" => {
+            core.collapse_cursors();
+            Ok(())
+        }
+        "duplicate_line" => {
+            core.duplicate_line();
+            Ok(())
+        }
+        "move_line_up" => {
+            if !core.move_lines_up() {
+                core.status = Some(Status {
+                    text: "Already at the top".to_string(),
+                    is_error: true,
+                });
+            }
+            Ok(())
+        }
+        "move_line_down" => {
+            if !core.move_lines_down() {
+                core.status = Some(Status {
+                    text: "Already at the bottom".to_string(),
+                    is_error: true,
+                });
+            }
+            Ok(())
+        }
+        "fold_toggle" => {
+            if args.is_empty() {
+                return Err(ScriptError::new(line, "usage: fold_toggle <line>"));
+            }
+            let row = parse_usize(&args[0], line, "line")?;
+            if !core.folding.enabled {
+                core.set_folding_enabled(true);
+            }
+            if !core.toggle_fold_at(row.saturating_sub(1)) {
+                core.status = Some(Status {
+                    text: "No fold at that line".to_string(),
+                    is_error: true,
+                });
+            }
             Ok(())
         }
         "help" => {

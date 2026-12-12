@@ -131,18 +131,37 @@ impl App {
             return;
         }
 
+        // Esc collapses extra cursors back to the primary one.
+        if matches!(key.code, KeyCode::Esc) && self.core.borrow().cursor_count() > 1 {
+            let mut core = self.core.borrow_mut();
+            core.collapse_cursors();
+            core.status = None;
+            return;
+        }
+
         // Ctrl+P / Alt+X open the DScript command prompt.
         if is_command_prompt_key(&key) {
             self.core.borrow_mut().prompt = Some(Prompt::new());
             return;
         }
 
-        // Alt+H is a fallback for Ctrl+H on terminals that send it as Backspace.
-        if key.modifiers.contains(KeyModifiers::ALT)
-            && matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H'))
-        {
-            self.core.borrow_mut().search_open(SearchMode::Replace);
-            return;
+        // Alt+Up/Down move lines; Alt+H opens replace (Ctrl+H fallback).
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Up => {
+                    self.core.borrow_mut().move_lines_up();
+                    return;
+                }
+                KeyCode::Down => {
+                    self.core.borrow_mut().move_lines_down();
+                    return;
+                }
+                KeyCode::Char('h') | KeyCode::Char('H') => {
+                    self.core.borrow_mut().search_open(SearchMode::Replace);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -228,6 +247,32 @@ impl App {
                             text: if ok { "Redo" } else { "Nothing to redo" }.to_string(),
                             is_error: !ok,
                         });
+                        return;
+                    }
+                    'd' => {
+                        let mut core = self.core.borrow_mut();
+                        if shift {
+                            core.duplicate_line();
+                            core.status = Some(Status {
+                                text: "Duplicated line".to_string(),
+                                is_error: false,
+                            });
+                        } else if core.select_next_occurrence() {
+                            let count = core.cursor_count();
+                            core.status = Some(Status {
+                                text: if count <= 1 {
+                                    "Selected word".to_string()
+                                } else {
+                                    format!("{count} cursors")
+                                },
+                                is_error: false,
+                            });
+                        } else {
+                            core.status = Some(Status {
+                                text: "No more matches".to_string(),
+                                is_error: true,
+                            });
+                        }
                         return;
                     }
                     'f' => {

@@ -23,6 +23,12 @@ commands and startup configuration.
   rather than a single letter.
 - **Find & replace** — `Ctrl+F` / `Ctrl+H` with live match highlighting and
   `Enter` / `Shift+Enter` jumps.
+- **Multi-cursor** — `Ctrl+D` adds the next occurrence, `Alt+click` adds a
+  cursor, and edits apply everywhere at once.
+- **Line tools** — duplicate (`Ctrl+Shift+D`) and move lines (`Alt+Up` /
+  `Alt+Down`).
+- **Folding** — optional and off by default; indentation-based by default,
+  plugin-overridable, with clickable gutter markers.
 - **Smart editing** — keeps indentation on Enter and auto-closes `()`, `[]`,
   `{}`, and `""` (both optional).
 - **Mouse support** — click to place the cursor, scroll wheel to move the view.
@@ -68,11 +74,17 @@ dao             # start with an empty buffer
 | Ctrl+A | Select all |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+D | Select next occurrence / add cursor |
+| Ctrl+Shift+D | Duplicate line |
+| Alt+Up / Alt+Down | Move line up / down |
 | Ctrl+F / Ctrl+H | Find / replace |
 | Ctrl+S / Ctrl+Q | Save / quit |
 | Ctrl+P or Alt+X | Open the DScript prompt |
+| Esc | Collapse extra cursors |
 | Mouse drag | Select text |
+| Alt+click | Add a cursor |
 | Double / triple click | Select word / line |
+| Click gutter marker | Fold / unfold |
 | Mouse wheel | Scroll the view |
 
 In find/replace, `Enter` jumps to the next match, `Shift+Enter` to the previous,
@@ -125,6 +137,30 @@ set auto_indent off
 set auto_close off
 ```
 
+Multi-cursor, lines, and folding:
+
+```text
+cursor_add 3 1      # add a cursor (1-based line, column)
+cursor_next         # same as Ctrl+D
+cursor_clear
+duplicate_line
+move_line_up
+move_line_down
+fold_toggle 2       # toggle the fold at line 2
+set folding on
+```
+
+### Folding
+
+Folding is off by default. `set folding on` enables the built-in
+indentation-based provider (tabs or spaces). Folded regions show a `▾`/`▸`
+marker in the gutter — click it to fold or unfold.
+
+The provider is pluggable: a plugin can install its own ranges (for example,
+based on `{}` or LSP folding ranges) with `dao.folding.set_ranges(...)`, and
+return to the built-in provider with `dao.folding.use_builtin()`. See
+`examples/plugins/bracefold.luau` for a working brace-based provider.
+
 ## Plugins
 
 Plugins are Luau files that return a table with `on_render`, `on_key`, and
@@ -136,6 +172,8 @@ Plugins can also drive selection and the clipboard: `dao.selection.range()`,
 `select_all()`, and `dao.clipboard.get()/set()` (plus `dao.copy/cut/paste`).
 History is available as `dao.history.undo()/redo()/can_undo()/can_redo()`, and
 search as `dao.search.find()/next()/prev()/matches()/replace_all()`.
+Multi-cursor uses `dao.cursors.list()/count()/add()/clear()/select_next()`, and
+folding uses `dao.folding.*` (`toggle`, `set_ranges`, `visible_rows`, …).
 Mouse events carry a `clicks` field (1/2/3) for double/triple click.
 
 ```lua
@@ -150,6 +188,25 @@ return M
 
 Drop plugins in `./plugins` or `~/.config/dao/plugins`. The code renderer itself
 is `src/plugins/editor.luau` — run with `DAO_NO_BUILTIN=1` to see the bare core.
+
+## Architecture
+
+```text
+src/
+  buffer.rs     document model + edit operations
+  core.rs       cursors, view, selection, prompt, options (no rendering)
+  history.rs    undo/redo with word/pause coalescing
+  search.rs     find & replace state and matching
+  folding.rs    optional indentation folding + plugin-provided ranges
+  clipboard.rs  system clipboard with in-process fallback
+  app.rs        event loop; plugins → prompt → default editing
+  script/       DScript: lexer, parser, interpreter
+  plugin/       Luau VM, dispatch, `dao` API
+  ui.rs         replays plugin draw ops, then the status line / prompt
+  plugins/      built-in editor plugin (code rendering + mouse)
+```
+
+Run the test suite with `cargo test`.
 
 ---
 

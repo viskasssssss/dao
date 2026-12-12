@@ -99,6 +99,229 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
             })?,
         )?;
     }
+    {
+        let c = core.clone();
+        dao.set(
+            "move_cursor",
+            lua.create_function(move |_, (row, col): (i64, i64)| {
+                c.borrow_mut().move_cursor(row, col);
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // --- dao.cursors -----------------------------------------------------
+    let cursors = lua.create_table()?;
+    {
+        let c = core.clone();
+        cursors.set(
+            "list",
+            lua.create_function(move |lua, ()| {
+                let c = c.borrow();
+                let arr = lua.create_table()?;
+                for (i, cur) in c.cursors.iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("row", cur.row as i64)?;
+                    t.set("col", cur.col as i64)?;
+                    match cur.anchor {
+                        Some((row, col)) => {
+                            t.set("anchor_row", row as i64)?;
+                            t.set("anchor_col", col as i64)?;
+                        }
+                        None => {
+                            t.set("anchor_row", mlua::Value::Nil)?;
+                            t.set("anchor_col", mlua::Value::Nil)?;
+                        }
+                    }
+                    arr.set(i + 1, t)?;
+                }
+                Ok(arr)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        cursors.set(
+            "count",
+            lua.create_function(move |_, ()| Ok(c.borrow().cursors.len() as i64))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        cursors.set(
+            "add",
+            lua.create_function(move |_, (row, col): (i64, i64)| {
+                c.borrow_mut().add_cursor(row, col);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        cursors.set(
+            "clear",
+            lua.create_function(move |_, ()| {
+                c.borrow_mut().collapse_cursors();
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        cursors.set(
+            "select_next",
+            lua.create_function(move |_, ()| Ok(c.borrow_mut().select_next_occurrence()))?,
+        )?;
+    }
+    dao.set("cursors", cursors)?;
+
+    // --- dao.folding -----------------------------------------------------
+    let folding = lua.create_table()?;
+    {
+        let c = core.clone();
+        folding.set(
+            "enabled",
+            lua.create_function(move |_, ()| {
+                let mut c = c.borrow_mut();
+                c.ensure_folds();
+                Ok(c.folding.enabled)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "set_enabled",
+            lua.create_function(move |_, on: bool| {
+                c.borrow_mut().set_folding_enabled(on);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "toggle",
+            lua.create_function(move |_, row: i64| {
+                let row = row.max(0) as usize;
+                Ok(c.borrow_mut().toggle_fold_at(row))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "is_fold_start",
+            lua.create_function(move |_, row: i64| {
+                Ok(c.borrow_mut().is_fold_start(row.max(0) as usize))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "is_folded",
+            lua.create_function(move |_, row: i64| {
+                Ok(c.borrow_mut().is_folded(row.max(0) as usize))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "is_hidden",
+            lua.create_function(move |_, row: i64| {
+                Ok(c.borrow_mut().is_hidden(row.max(0) as usize))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "regions",
+            lua.create_function(move |lua, ()| {
+                let mut c = c.borrow_mut();
+                let regions = c.fold_regions();
+                let arr = lua.create_table()?;
+                for (i, r) in regions.iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("start_row", r.start as i64)?;
+                    t.set("end_row", r.end as i64)?;
+                    t.set("folded", c.folding.folded.contains(&r.start))?;
+                    arr.set(i + 1, t)?;
+                }
+                Ok(arr)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "visible_rows",
+            lua.create_function(move |lua, ()| {
+                let mut c = c.borrow_mut();
+                let rows = c.visible_rows();
+                let arr = lua.create_table()?;
+                for (i, row) in rows.iter().enumerate() {
+                    arr.set(i + 1, *row as i64)?;
+                }
+                Ok(arr)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "display_row",
+            lua.create_function(move |_, row: i64| {
+                let mut c = c.borrow_mut();
+                Ok(c.display_row_of(row.max(0) as usize).map(|d| d as i64))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "buffer_row",
+            lua.create_function(move |_, display: i64| {
+                let mut c = c.borrow_mut();
+                Ok(c.buffer_row_at(display.max(0) as usize).map(|r| r as i64))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "set_ranges",
+            lua.create_function(move |_, ranges: Table| {
+                let mut list = Vec::new();
+                for pair in ranges.sequence_values::<Table>() {
+                    let t = pair?;
+                    let start: i64 = t.get("start_row").unwrap_or(0);
+                    let end: i64 = t.get("end_row").unwrap_or(0);
+                    if start >= 0 && end > start {
+                        list.push(crate::folding::FoldRegion {
+                            start: start as usize,
+                            end: end as usize,
+                        });
+                    }
+                }
+                c.borrow_mut().set_fold_ranges(list);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        folding.set(
+            "use_builtin",
+            lua.create_function(move |_, ()| {
+                c.borrow_mut().use_builtin_folds();
+                Ok(())
+            })?,
+        )?;
+    }
+    dao.set("folding", folding)?;
 
     // --- dao.view --------------------------------------------------------
     let view = lua.create_table()?;
@@ -153,9 +376,7 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
         view.set(
             "set_scroll",
             lua.create_function(move |_, v: i64| {
-                let mut c = c.borrow_mut();
-                let max = c.buffer.line_count().saturating_sub(1) as i64;
-                c.scroll = v.clamp(0, max) as usize;
+                c.borrow_mut().set_scroll(v);
                 Ok(())
             })?,
         )?;
@@ -234,8 +455,8 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
             "anchor",
             lua.create_function(move |_, ()| {
                 let c = c.borrow();
-                match c.selection {
-                    Some(s) => Ok((Some(s.anchor_row as i64), Some(s.anchor_col as i64))),
+                match c.cursors.first().and_then(|cur| cur.anchor) {
+                    Some((row, col)) => Ok((Some(row as i64), Some(col as i64))),
                     None => Ok((None, None)),
                 }
             })?,

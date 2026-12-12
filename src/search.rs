@@ -101,6 +101,7 @@ impl Core {
 
     pub fn search_open(&mut self, mode: SearchMode) {
         self.prompt = None;
+        self.collapse_cursors();
         let previous_query = self.search.query.clone();
         let replacement = self.search.replacement.clone();
         let repl_cursor = replacement.chars().count();
@@ -332,6 +333,7 @@ impl Core {
 
     /// Replace the current match with the replacement text, then advance.
     pub fn search_replace_current(&mut self) -> bool {
+        self.collapse_cursors();
         let Some(index) = self.search.current else {
             return self.search_next(false);
         };
@@ -347,7 +349,7 @@ impl Core {
         self.buffer.row = m.row;
         self.buffer.col = m.col;
         self.buffer.insert_str(&replacement);
-        self.selection = None;
+        self.clear_selection();
 
         self.search.matches = find_matches(self.buffer.lines(), &self.search.query);
         self.search.current = None;
@@ -357,6 +359,7 @@ impl Core {
 
     /// Replace every case-insensitive occurrence of `find` with `replace`.
     pub fn search_replace_all(&mut self, find: &str, replace: &str) -> usize {
+        self.collapse_cursors();
         if find.is_empty() {
             return 0;
         }
@@ -391,7 +394,7 @@ impl Core {
         let max_row = self.buffer.line_count().saturating_sub(1);
         self.buffer.row = self.buffer.row.min(max_row);
         self.buffer.col = self.buffer.col.min(self.buffer.line_len(self.buffer.row));
-        self.selection = None;
+        self.clear_selection();
 
         if !self.search.query.is_empty() {
             self.search.matches = find_matches(self.buffer.lines(), &self.search.query);

@@ -6,6 +6,7 @@ mod app;
 mod buffer;
 mod clipboard;
 mod core;
+mod folding;
 mod history;
 mod plugin;
 mod render;
@@ -228,12 +229,16 @@ fn print_usage() {
          Enter                                New line\n  \
          Backspace / Delete                   Delete text\n  \
          Ctrl+Z / Ctrl+Y                      Undo / redo\n  \
+         Ctrl+D                               Select next occurrence / add cursor\n  \
+         Ctrl+Shift+D                         Duplicate line\n  \
          Ctrl+A                               Select all\n  \
          Ctrl+C / Ctrl+X / Ctrl+V             Copy / cut / paste\n  \
          Ctrl+F / Ctrl+H                      Find / replace\n  \
+         Alt+Up / Alt+Down                    Move line up / down\n  \
          Ctrl+P / Alt+X                       DScript command prompt\n  \
          Ctrl+S                               Save\n  \
-         Ctrl+Q                               Quit\n\n\
+         Ctrl+Q                               Quit\n  \
+         Esc                                  Collapse extra cursors\n\n\
          Find / replace:\n  \
          Enter / Shift+Enter                  Next / previous match\n  \
          Tab                                  Switch to the replacement field\n  \
@@ -242,11 +247,15 @@ fn print_usage() {
          Click                                Place the cursor\n  \
          Drag                                 Select text\n  \
          Double / triple click                Select word / line\n  \
+         Alt+click                            Add a cursor\n  \
+         Click a gutter marker                Fold / unfold\n  \
          Scroll wheel                         Scroll the view\n\n\
          DScript:\n  \
          ~/.daorc runs automatically at startup; plugins can call dao.ds.run()\n  \
          auto_indent and auto_close are on by default:\n  \
-         set auto_indent off    set auto_close off\n\n\
+         set auto_indent off    set auto_close off\n  \
+         folding is off by default; enable indentation folding with:\n  \
+         set folding on\n\n\
          Plugins:\n  \
          Luau plugins load from ./plugins and $XDG_CONFIG_HOME/dao/plugins\n",
         env!("CARGO_PKG_VERSION")

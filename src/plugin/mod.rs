@@ -191,6 +191,15 @@ mod tests {
         (host, core)
     }
 
+    fn host_with_text(text: &str, source: &str) -> (Host, Rc<RefCell<Core>>) {
+        let mut buffer = Buffer::empty();
+        buffer.insert_str(text);
+        let core = Rc::new(RefCell::new(Core::new(buffer)));
+        let host = Host::new(core.clone()).unwrap();
+        host.load_plugin("test.luau", source).unwrap();
+        (host, core)
+    }
+
     #[test]
     fn plugin_can_read_buffer_and_draw() {
         let (host, _core) = host_with(
@@ -367,5 +376,80 @@ mod tests {
         let c = core.borrow();
         assert_eq!(c.buffer.line(0), "hello");
         assert_eq!(c.buffer.line(1), "world");
+    }
+
+    #[test]
+    fn plugin_can_use_multicursors() {
+        let (host, core) = host_with(
+            r##"
+            return {
+              on_render = function(canvas)
+                dao.cursors.add(1, 0)
+                local list = dao.cursors.list()
+                local count = dao.cursors.count()
+                local first_row = list[1].row
+                dao.cursors.clear()
+                local after = dao.cursors.count()
+                canvas:text(0, 0, count .. "|" .. first_row .. "|" .. after)
+              end,
+            }
+            "##,
+        );
+
+        let (ops, _) = host.dispatch_render(40, 10).unwrap();
+        assert_eq!(ops[0].text, "2|1|1", "{}", ops[0].text);
+        let c = core.borrow();
+        assert_eq!(c.cursor_count(), 1);
+    }
+
+    #[test]
+    fn plugin_can_configure_folding() {
+        let (host, core) = host_with_text(
+            "a\n\tb\n\tc\nd",
+            r##"
+            return {
+              on_render = function(canvas)
+                dao.folding.set_enabled(true)
+                local before = #dao.folding.visible_rows()
+                local ok = dao.folding.toggle(0)
+                local after = #dao.folding.visible_rows()
+                local hidden = dao.folding.display_row(2)
+                local regions = #dao.folding.regions()
+                dao.folding.use_builtin()
+                canvas:text(0, 0, before .. "|" .. tostring(ok) .. "|" .. after
+                  .. "|" .. tostring(hidden) .. "|" .. regions)
+              end,
+            }
+            "##,
+        );
+
+        let (ops, _) = host.dispatch_render(40, 10).unwrap();
+        assert_eq!(ops[0].text, "4|true|2|nil|1", "{}", ops[0].text);
+        let c = core.borrow();
+        assert!(c.folding.enabled);
+    }
+
+    #[test]
+    fn plugin_can_install_custom_fold_ranges() {
+        let (host, core) = host_with_text(
+            "{\n  a\n  b\n}\nz",
+            r##"
+            return {
+              on_render = function(canvas)
+                dao.folding.set_ranges({
+                  { start_row = 0, end_row = 3 },
+                })
+                local regions = dao.folding.regions()
+                canvas:text(0, 0, tostring(#regions) .. "|" .. tostring(regions[1].start_row)
+                  .. "|" .. tostring(regions[1].end_row))
+              end,
+            }
+            "##,
+        );
+
+        let (ops, _) = host.dispatch_render(40, 10).unwrap();
+        assert_eq!(ops[0].text, "1|0|3", "{}", ops[0].text);
+        let c = core.borrow();
+        assert_eq!(c.folding.custom.as_ref().unwrap().len(), 1);
     }
 }

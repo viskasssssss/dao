@@ -18,6 +18,7 @@ pub struct Buffer {
     pub path: Option<String>,
 }
 
+#[allow(dead_code)] // cursor-movement helpers are also part of the buffer's public API
 impl Buffer {
     /// Create an empty, unnamed buffer.
     pub fn empty() -> Self {
@@ -109,6 +110,26 @@ impl Buffer {
     /// The character at `(row, col)`, if it exists.
     pub fn char_at(&self, row: usize, col: usize) -> Option<char> {
         self.lines.get(row).and_then(|line| line.chars().nth(col))
+    }
+
+    /// Insert a whole line at `index` (clamped).
+    pub fn insert_line_at(&mut self, index: usize, line: String) {
+        let index = index.min(self.lines.len());
+        self.lines.insert(index, line);
+        self.dirty = true;
+    }
+
+    /// Remove a line, returning it. Always keeps at least one line.
+    pub fn remove_line(&mut self, index: usize) -> Option<String> {
+        if index >= self.lines.len() {
+            return None;
+        }
+        let line = self.lines.remove(index);
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.dirty = true;
+        Some(line)
     }
 
     /// Number of characters (not bytes) on a line, or 0 if out of range.

@@ -307,4 +307,57 @@ mod tests {
         let err = run("set auto_close maybe", &mut core).unwrap_err();
         assert!(err.message.contains("auto_close"), "{err}");
     }
+
+    #[test]
+    fn cursor_commands() {
+        let mut core = core_with("a\nb");
+        run_ok("cursor_add 2 1", &mut core);
+        run_ok("cursor_add 1 1", &mut core);
+        assert_eq!(core.cursor_count(), 2);
+
+        run_ok("insert X", &mut core);
+        assert_eq!(core.buffer.line(0), "Xa");
+        assert_eq!(core.buffer.line(1), "Xb");
+
+        run_ok("cursor_clear", &mut core);
+        assert_eq!(core.cursor_count(), 1);
+    }
+
+    #[test]
+    fn cursor_next_command() {
+        let mut core = core_with("foo foo foo");
+        run_ok("goto 1 1\ncursor_next", &mut core);
+        assert_eq!(core.cursor_count(), 1);
+        run_ok("cursor_next", &mut core);
+        assert_eq!(core.cursor_count(), 2);
+        run_ok("cursor_next", &mut core);
+        assert_eq!(core.cursor_count(), 3);
+    }
+
+    #[test]
+    fn duplicate_and_move_line_commands() {
+        let mut core = core_with("one\ntwo");
+        run_ok("goto 1 1\nduplicate_line", &mut core);
+        assert_eq!(core.buffer.lines(), &["one", "one", "two"]);
+
+        let mut core = core_with("one\ntwo\nthree");
+        run_ok("goto 2 1\nmove_line_up", &mut core);
+        assert_eq!(core.buffer.lines(), &["two", "one", "three"]);
+        run_ok("move_line_down", &mut core);
+        assert_eq!(core.buffer.lines(), &["one", "two", "three"]);
+    }
+
+    #[test]
+    fn folding_commands() {
+        let mut core = core_with("a\n\tb\n\tc\nd");
+        run_ok("set folding on", &mut core);
+        assert!(core.folding.enabled);
+        assert_eq!(core.visible_count(), 4);
+
+        run_ok("fold_toggle 1", &mut core);
+        assert_eq!(core.visible_count(), 2);
+
+        run_ok("set folding off", &mut core);
+        assert_eq!(core.visible_count(), 4);
+    }
 }

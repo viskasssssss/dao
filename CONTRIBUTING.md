@@ -36,6 +36,7 @@ cargo build --release
 | `src/core.rs` | Cursor, view, selection, prompt, options, default editing |
 | `src/history.rs` | Undo/redo with word/pause coalescing |
 | `src/search.rs` | Find & replace state and matching |
+| `src/folding.rs` | Optional indentation folding + plugin-provided ranges |
 | `src/clipboard.rs` | System clipboard with an in-process fallback |
 | `src/app.rs` | Event loop and input routing |
 | `src/script/` | DScript lexer, parser, and interpreter |
@@ -64,6 +65,8 @@ See `examples/plugins/hello.luau` for a complete example. Plugins can:
 - read/write the clipboard with `dao.clipboard.*` or `dao.copy/cut/paste`
 - undo/redo with `dao.history.*`
 - search and replace with `dao.search.*`
+- manage cursors with `dao.cursors.*`
+- provide fold ranges with `dao.folding.set_ranges(...)` (e.g. brace- or LSP-based)
 - run DScript with `dao.ds.run(source)` and inspect the returned error
 
 Plugin errors are logged to `$DAO_LOG` (default: the system temp dir) rather

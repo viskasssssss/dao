@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::core::Core;
+use crate::core::{Core, Cursor};
 
 /// A pause longer than this starts a new undo group.
 const PAUSE: Duration = Duration::from_millis(600);
@@ -41,8 +41,7 @@ impl EditKind {
 #[derive(Clone)]
 struct Snapshot {
     lines: Vec<String>,
-    row: usize,
-    col: usize,
+    cursors: Vec<Cursor>,
 }
 
 pub struct History {
@@ -67,8 +66,7 @@ impl Core {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             lines: self.buffer.snapshot_lines(),
-            row: self.buffer.row,
-            col: self.buffer.col,
+            cursors: self.cursors.clone(),
         }
     }
 
@@ -134,10 +132,14 @@ impl Core {
 
     fn restore_snapshot(&mut self, snap: Snapshot) {
         self.buffer.restore_lines(snap.lines);
-        let max_row = self.buffer.line_count().saturating_sub(1);
-        self.buffer.row = snap.row.min(max_row);
-        self.buffer.col = snap.col.min(self.buffer.line_len(self.buffer.row));
-        self.selection = None;
+        self.cursors = if snap.cursors.is_empty() {
+            vec![Cursor::collapsed(0, 0)]
+        } else {
+            snap.cursors
+        };
+        self.dedupe_cursors();
+        self.sync_primary();
+        self.invalidate_folds();
         self.buffer.dirty = self.buffer.snapshot_lines() != self.history.saved_lines;
         self.refresh_search();
     }
@@ -219,7 +221,7 @@ mod tests {
     #[test]
     fn backspaces_coalesce() {
         let mut core = core_with("abc");
-        core.buffer.col = 3;
+        core.set_cursor(0, 3);
         core.edit_backspace();
         core.edit_backspace();
         core.edit_backspace();
@@ -256,7 +258,7 @@ mod tests {
     fn undo_restores_cursor() {
         let mut core = core_with("");
         type_str(&mut core, "abc");
-        core.buffer.col = 1;
+        core.set_cursor(0, 1);
         core.break_undo_group();
         type_str(&mut core, "X");
         assert_eq!(core.buffer.line(0), "aXbc");

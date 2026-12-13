@@ -25,6 +25,9 @@ commands and startup configuration.
   `Enter` / `Shift+Enter` jumps.
 - **Multi-cursor** — `Ctrl+D` adds the next occurrence, `Alt+click` adds a
   cursor, and edits apply everywhere at once.
+- **Tiled splits** — edit several files at once in Vim-style horizontal and
+  vertical splits, each with independent undo/redo, search, folding, and scroll
+  state.
 - **Line tools** — duplicate (`Ctrl+Shift+D`) and move lines (`Alt+Up` /
   `Alt+Down`).
 - **Folding** — optional and off by default; indentation-based by default,
@@ -62,8 +65,9 @@ cargo build --release
 ## Usage
 
 ```sh
-dao main.py     # open a file (created on save if missing)
-dao             # start with an empty buffer
+dao main.py             # open a file (created on save if missing)
+dao a.rs b.rs c.rs      # first file in the editor, the rest as tiled splits
+dao                     # start with an empty buffer
 ```
 
 | Key | Action |
@@ -79,6 +83,13 @@ dao             # start with an empty buffer
 | Alt+Up / Alt+Down | Move line up / down |
 | Ctrl+F / Ctrl+H | Find / replace |
 | Ctrl+S / Ctrl+Q | Save / quit |
+| Ctrl+Shift+S | Save all documents |
+| Ctrl+N | New split window |
+| Ctrl+W h/j/k/l | Focus split left/down/up/right |
+| Ctrl+W w | Next split |
+| Ctrl+W c | Close focused split |
+| Ctrl+W o | Close other splits |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous split |
 | Ctrl+P or Alt+X | Open the DScript prompt |
 | Esc | Collapse extra cursors |
 | Mouse drag | Select text |
@@ -122,6 +133,36 @@ copy                # copy the selection, or the current line
 cut
 paste
 ```
+
+Files and splits:
+
+```text
+open notes.txt      # open (or create) a file in a horizontal split
+split notes.txt     # same, with an explicit path
+vsplit notes.txt    # open in a vertical split
+new                 # new untitled horizontal split
+vnew                # new untitled vertical split
+windows             # show window ids and titles in the command line
+window 2            # focus window id 2
+window_next         # next split / editor
+window_prev         # previous split / editor
+wincmd h/j/k/l      # focus left/down/up/right
+wincmd w            # next split
+wincmd c            # close focused split
+wincmd o            # close other splits
+only                # keep only the focused split
+wincmd =            # equalize splits
+focus_editor        # return to the root editor pane
+close               # close the focused split (refuses if dirty)
+close!              # close even with unsaved changes
+save_all            # save every dirty document
+```
+
+Splits are tiled, not floating: they share the screen like Vim windows, have no
+title bar, reserve a status line when more than one pane is visible, and use a
+single separator column between vertical splits. Every editor split carries its
+own document, cursor/selection state, undo history, search, and folding state.
+`open` focuses an existing split instead of opening the same path twice.
 
 History and search:
 
@@ -176,16 +217,19 @@ Multi-cursor uses `dao.cursors.list()/count()/add()/clear()/select_next()`, and
 folding uses `dao.folding.*` (`toggle`, `set_ranges`, `visible_rows`, …).
 Mouse events carry a `clicks` field (1/2/3) for double/triple click.
 
-Plugins can create their own windows with
-`dao.windows.create{ title, x, y, width, height, border, on_render, on_key,
-on_mouse, on_close }`. The core owns the border, title, focus and z-order; the
-plugin draws inside the content canvas passed to `on_render`. Manage windows
-with `dao.windows.list()/count()/focused()`, `focus()`, `focus_editor()`,
-`cycle()`, `bring_to_front()`, `set_title()`, `set_rect()`, `move()`,
-`resize()`, and `close()`. A focused window gets keys before the editor.
-Mouse coordinates in a window callback are content-relative, with `screen_x` /
-`screen_y` for the absolute cell; clicking outside a window returns focus to
-the editor. `dao.windows.screen()` returns the available text-area size.
+Plugins can create tiled panes with
+`dao.windows.create{ title, split, before, on_render, on_key, on_mouse,
+on_close }`. `split` is `"horizontal"` (default) or `"vertical"`; `before`
+controls whether the pane is inserted above/left of the focused pane. The core
+owns the split layout, focus, separator, and status line; the plugin draws
+inside the content canvas passed to `on_render`. Manage panes with
+`dao.windows.list()/count()/focused()`, `focus()`, `focus_editor()`,
+`cycle()`, `set_title()`, and `close()`. A focused pane gets keys before the
+editor. Mouse coordinates in a window callback are content-relative, with
+`screen_x` / `screen_y` for the absolute cell. `dao.windows.screen()` returns
+the available text-area size. DScript's `open`/`split` commands are built on
+these tiled panes, so each file split gets its own document and the built-in
+editor plugin's rendering and mouse handling.
 
 ```lua
 local M = {}
@@ -205,17 +249,17 @@ is `src/plugins/editor.luau` — run with `DAO_NO_BUILTIN=1` to see the bare cor
 ```text
 src/
   buffer.rs     document model + edit operations
-  core.rs       cursors, view, selection, prompt, options (no rendering)
+  core.rs       documents, cursors, view, selection, prompt, options (no rendering)
   history.rs    undo/redo with word/pause coalescing
   search.rs     find & replace state and matching
   folding.rs    optional indentation folding + plugin-provided ranges
   clipboard.rs  system clipboard with in-process fallback
-  app.rs        event loop; prompts → focused window → core shortcuts → plugins
+  app.rs        event loop; prompts → focused pane → core shortcuts → plugins
   script/       DScript: lexer, parser, interpreter
   plugin/       Luau VM, dispatch, `dao` API
   render.rs     shared draw ops produced by plugins
-  ui.rs         replays plugin draw ops and windows, then the status line / prompt
-  windows.rs    plugin-managed windows: geometry, focus, z-order
+  ui.rs         replays pane draw ops, separators, and status lines
+  windows.rs    Vim-style split tree, focus, and per-pane geometry
   plugins/      built-in editor plugin (code rendering + mouse)
 ```
 

@@ -1,18 +1,19 @@
 //! Terminal rendering.
 //!
 //! The UI is intentionally thin: it replays the draw ops produced by plugins
-//! onto the frame and then draws the core-owned status line on top. It contains
-//! no knowledge of buffers, gutters, or how code is displayed.
+//! into tiled pane content, then draws separators, per-pane status lines, and
+//! the command line. It contains no knowledge of buffers or gutters.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::core::{Core, Prompt};
 use crate::render::{Op, WindowFrame};
 use crate::search::{SearchField, SearchMode, SearchState};
+use crate::windows::PaneLayout;
 
 const STATUS_BG: Color = Color::Rgb(30, 32, 40);
 const STATUS_FG: Color = Color::Rgb(200, 205, 215);
@@ -20,8 +21,8 @@ const GUTTER_FG: Color = Color::Rgb(90, 95, 110);
 const ACCENT: Color = Color::Rgb(120, 180, 255);
 const DIRTY_FG: Color = Color::Rgb(240, 190, 90);
 
-/// Draw a frame: plugin ops first, then plugin windows, then the status line
-/// and cursor.
+/// Draw a frame: tiled pane content, separators/status lines, then the command
+/// line and cursor.
 pub fn draw(
     frame: &mut Frame,
     core: &Core,
@@ -34,16 +35,31 @@ pub fn draw(
         return;
     }
 
-    // Replay plugin draw operations.
-    {
-        let buf = frame.buffer_mut();
-        for op in ops {
-            buf.set_string(op.x, op.y, &op.text, op.style.to_style());
-        }
+    let layout = core.panes();
+    let text_area = core.text_area();
+    frame.render_widget(Clear, text_area);
+
+    for pane in &layout.panes {
+        let pane_ops = match pane.id {
+            None => ops,
+            Some(id) => windows
+                .iter()
+                .find(|window| window.id == Some(id))
+                .map(|window| window.ops.as_slice())
+                .unwrap_or(&[]),
+        };
+        draw_ops(frame, pane.content, pane_ops);
     }
 
-    // Plugin windows sit above background plugin output, in z-order.
-    draw_windows(frame, core, windows);
+    for separator in &layout.separators {
+        draw_separator(frame, *separator);
+    }
+
+    if layout.panes.len() > 1 {
+        for pane in &layout.panes {
+            draw_pane_status(frame, core, *pane);
+        }
+    }
 
     let status_area = Rect {
         x: area.x,
@@ -52,32 +68,37 @@ pub fn draw(
         height: 1,
     };
 
-    // A focused window owns the terminal cursor. With no focused window the
-    // background plugin cursor is used.
-    let effective_cursor = if let Some(window) = core.focused_window() {
-        let content = core.content_rect(window);
-        windows
-            .iter()
-            .find(|frame| frame.id == window.id)
-            .and_then(|frame| {
-                let (x, y) = frame.cursor?;
-                if x < content.width && y < content.height {
-                    Some((content.x + x, content.y + y))
-                } else {
-                    None
-                }
-            })
-    } else {
-        cursor
-    };
+    let focused = core.focused_window_id();
+    let effective_cursor = layout
+        .panes
+        .iter()
+        .find(|pane| pane.id == focused)
+        .and_then(|pane| {
+            let local = match focused {
+                None => cursor,
+                Some(id) => windows
+                    .iter()
+                    .find(|window| window.id == Some(id))
+                    .and_then(|window| window.cursor),
+            }?;
+            if local.0 < pane.content.width && local.1 < pane.content.height {
+                Some((pane.content.x + local.0, pane.content.y + local.1))
+            } else {
+                None
+            }
+        });
 
-    // The command prompt overlays the status line when open.
+    // The command prompt overlays the command line when open.
     if let Some(prompt) = &core.prompt {
         draw_prompt(frame, prompt, status_area);
     } else if core.search.open {
         draw_search(frame, &core.search, status_area);
     } else {
-        draw_status(frame, core, status_area);
+        if layout.panes.len() > 1 {
+            draw_command_line(frame, core, status_area);
+        } else {
+            draw_status(frame, core, status_area);
+        }
         if let Some((x, y)) = effective_cursor {
             if x < area.width && y < area.height {
                 frame.set_cursor_position((x, y));
@@ -86,51 +107,90 @@ pub fn draw(
     }
 }
 
-/// Draw each window's cleared background, plugin content, border, and title.
-fn draw_windows(frame: &mut Frame, core: &Core, windows: &[WindowFrame]) {
-    for window in core.windows() {
-        if window.rect.width == 0 || window.rect.height == 0 {
+fn draw_ops(frame: &mut Frame, content: Rect, ops: &[Op]) {
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    for op in ops {
+        if op.x >= content.width || op.y >= content.height {
             continue;
         }
-
-        frame.render_widget(Clear, window.rect);
-
-        let content = core.content_rect(window);
-        if content.width > 0 && content.height > 0 {
-            if let Some(frame_data) = windows.iter().find(|frame| frame.id == window.id) {
-                let buf = frame.buffer_mut();
-                for op in &frame_data.ops {
-                    if op.x >= content.width || op.y >= content.height {
-                        continue;
-                    }
-                    // Clip at the content edge so a long run cannot spill over
-                    // the border into another window.
-                    buf.set_stringn(
-                        content.x + op.x,
-                        content.y + op.y,
-                        &op.text,
-                        (content.width - op.x) as usize,
-                        op.style.to_style(),
-                    );
-                }
-            }
-        }
-
-        if window.border {
-            let focused = core.focused_window_id() == Some(window.id);
-            let style = if focused {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(GUTTER_FG)
-            };
-            let title = Line::from(Span::styled(format!(" {} ", window.title), style));
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(style)
-                .title(title);
-            frame.render_widget(block, window.rect);
-        }
+        buf.set_stringn(
+            content.x + op.x,
+            content.y + op.y,
+            &op.text,
+            (content.width - op.x) as usize,
+            op.style.to_style(),
+        );
     }
+}
+
+fn draw_separator(frame: &mut Frame, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    for y in area.y..area.y.saturating_add(area.height) {
+        buf.set_stringn(
+            area.x,
+            y,
+            "│",
+            area.width as usize,
+            Style::default().fg(GUTTER_FG),
+        );
+    }
+}
+
+fn draw_pane_status(frame: &mut Frame, core: &Core, pane: PaneLayout) {
+    let Some(area) = pane.status else {
+        return;
+    };
+    let focused = core.focused_window_id() == pane.id;
+    let style = if focused {
+        Style::default()
+            .fg(Color::Rgb(16, 16, 20))
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(GUTTER_FG).bg(STATUS_BG)
+    };
+
+    let title = core
+        .pane_display_title(pane.id)
+        .or_else(|| {
+            pane.id
+                .and_then(|id| core.window(id).map(|window| window.title.clone()))
+        })
+        .unwrap_or_else(|| "editor".to_string());
+    let label = match pane.id {
+        Some(id) => format!(" {id}: {title}"),
+        None => format!(" {title}"),
+    };
+    let position = core
+        .pane_buffer(pane.id)
+        .map(|buffer| format!("  Ln {}, Col {} ", buffer.row + 1, buffer.col + 1))
+        .unwrap_or_default();
+    let text = truncate_to(&format!("{label}{position}"), area.width as usize);
+    let line = Paragraph::new(Line::from(Span::styled(text, style))).style(style);
+    frame.render_widget(line, area);
+}
+
+fn draw_command_line(frame: &mut Frame, core: &Core, area: Rect) {
+    let (text, color) = match &core.status {
+        Some(status) => (
+            format!(" {} ", status.text),
+            if status.is_error { DIRTY_FG } else { STATUS_FG },
+        ),
+        None => (
+            " Ctrl+W window commands  Ctrl+P cmd  Ctrl+S save  Ctrl+Q quit ".to_string(),
+            GUTTER_FG,
+        ),
+    };
+    let text = truncate_to(&text, area.width as usize);
+    let line = Paragraph::new(Line::from(Span::styled(text, Style::default().fg(color))))
+        .style(Style::default().bg(STATUS_BG));
+    frame.render_widget(line, area);
 }
 
 fn draw_search(frame: &mut Frame, search: &SearchState, area: Rect) {
@@ -292,6 +352,12 @@ fn draw_status(frame: &mut Frame, core: &Core, area: Rect) {
         right.push(Span::styled(label, Style::default().fg(ACCENT)));
     }
 
+    if core.window_count() > 0 {
+        let label = format!("{} win ", core.window_count());
+        right_len += label.chars().count();
+        right.push(Span::styled(label, Style::default().fg(ACCENT)));
+    }
+
     right.push(Span::styled(position, Style::default().fg(STATUS_FG)));
 
     let hint = "│ Ctrl+P cmd  Ctrl+S save  Ctrl+Q quit ";
@@ -329,23 +395,25 @@ mod tests {
     use super::*;
     use crate::buffer::Buffer;
     use crate::render::StyleSpec;
+    use crate::windows::SplitDirection;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
     fn core_with_window() -> Core {
         let mut core = Core::new(Buffer::empty());
         core.set_geometry(40, 10);
-        core.create_window("Test".to_string(), Some(Rect::new(5, 2, 20, 5)), true);
+        core.create_window("Test".to_string(), SplitDirection::Horizontal, true);
         core
     }
 
     #[test]
-    fn draws_window_content_border_and_cursor() {
+    fn draws_tiled_content_status_and_cursor_without_borders() {
         let core = core_with_window();
         let id = core.focused_window_id().unwrap();
-        let content = core.content_rect(core.window(id).unwrap());
+        let content = core.pane_content_rect(Some(id)).unwrap();
+        let root = core.pane_content_rect(None).unwrap();
         let frames = vec![WindowFrame {
-            id,
+            id: Some(id),
             ops: vec![Op {
                 x: 0,
                 y: 0,
@@ -354,10 +422,16 @@ mod tests {
             }],
             cursor: Some((1, 1)),
         }];
+        let root_ops = vec![Op {
+            x: 0,
+            y: 0,
+            text: "root".to_string(),
+            style: StyleSpec::default(),
+        }];
 
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
         terminal
-            .draw(|frame| draw(frame, &core, &[], None, &frames))
+            .draw(|frame| draw(frame, &core, &root_ops, None, &frames))
             .unwrap();
 
         let cursor = terminal.get_cursor_position().unwrap();
@@ -367,24 +441,37 @@ mod tests {
             buffer.cell((content.x + 4, content.y)).unwrap().symbol(),
             "o"
         );
+        assert_eq!(buffer.cell((root.x, root.y)).unwrap().symbol(), "r");
         assert_eq!(
             cursor,
             ratatui::layout::Position::new(content.x + 1, content.y + 1)
         );
 
-        let top_border: String = (5..25)
-            .map(|x| buffer.cell((x, 2)).unwrap().symbol())
+        // The first row is content, not a title/border.
+        let title_row: String = (0..10)
+            .map(|x| buffer.cell((x, 0)).unwrap().symbol())
             .collect();
-        assert!(top_border.contains(" Test "), "{top_border}");
+        assert!(!title_row.contains("Test"), "{title_row}");
+        assert!(title_row.starts_with("hello"), "{title_row}");
+
+        let layout = core.panes();
+        let status = layout.panes[0].status.unwrap();
+        let status_text: String = (0..status.width)
+            .map(|x| buffer.cell((x, status.y)).unwrap().symbol())
+            .collect();
+        assert!(status_text.contains("Test"), "{status_text}");
     }
 
     #[test]
-    fn clips_window_content_to_its_content_area() {
-        let core = core_with_window();
-        let id = core.focused_window_id().unwrap();
-        let content = core.content_rect(core.window(id).unwrap());
+    fn vertical_split_draws_separator_and_clips_to_pane() {
+        let mut core = Core::new(Buffer::empty());
+        core.set_geometry(40, 10);
+        let id = core.create_window("Left".to_string(), SplitDirection::Vertical, true);
+        let content = core.pane_content_rect(Some(id)).unwrap();
+        let root = core.pane_content_rect(None).unwrap();
+        let separator = core.panes().separators[0];
         let frames = vec![WindowFrame {
-            id,
+            id: Some(id),
             ops: vec![Op {
                 x: 0,
                 y: 0,
@@ -393,19 +480,25 @@ mod tests {
             }],
             cursor: None,
         }];
-        let background = vec![Op {
-            x: 30,
-            y: 3,
+        let root_ops = vec![Op {
+            x: 1,
+            y: 0,
             text: "B".to_string(),
             style: StyleSpec::default(),
         }];
 
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
         terminal
-            .draw(|frame| draw(frame, &core, &background, None, &frames))
+            .draw(|frame| draw(frame, &core, &root_ops, None, &frames))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer.cell((30, content.y)).unwrap().symbol(), "B");
+        assert_eq!(
+            buffer.cell((separator.x, separator.y)).unwrap().symbol(),
+            "│"
+        );
+        assert_eq!(buffer.cell((root.x + 1, root.y)).unwrap().symbol(), "B");
+        // The long left-pane run is clipped before the separator/root pane.
+        assert!(content.x + content.width <= separator.x);
     }
 }

@@ -1,8 +1,8 @@
-//! The editor core: document, cursors, view state, and default editing.
+//! The editor core: documents, cursors, view state, and default editing.
 //!
 //! The core knows nothing about how text is *drawn* — that is the job of
-//! plugins. It owns the model, multi-cursor editing, undo/redo integration,
-//! search state, and folding state.
+//! plugins. It owns the active document model, per-window documents, multi-cursor
+//! editing, undo/redo integration, search state, and folding state.
 
 use std::collections::HashMap;
 
@@ -13,12 +13,44 @@ use crate::clipboard::Clipboard;
 use crate::folding::Folding;
 use crate::history::{EditKind, History};
 use crate::search::SearchState;
-use crate::windows::WindowManager;
+use crate::windows::{SplitDirection, WindowManager};
 
 /// A transient status-line message (e.g. save results, quit confirmation).
 pub struct Status {
     pub text: String,
     pub is_error: bool,
+}
+
+/// One editable document. The root editor and every editor window own one.
+pub struct Document {
+    pub buffer: Buffer,
+    pub scroll: usize,
+    pub hscroll: usize,
+    pub status: Option<Status>,
+    pub cursors: Vec<Cursor>,
+    pub history: History,
+    pub search: SearchState,
+    pub folding: Folding,
+}
+
+impl Document {
+    fn new(buffer: Buffer) -> Self {
+        let saved_lines = buffer.snapshot_lines();
+        Document {
+            buffer,
+            scroll: 0,
+            hscroll: 0,
+            status: None,
+            cursors: vec![Cursor::collapsed(0, 0)],
+            history: History::new(saved_lines),
+            search: SearchState::default(),
+            folding: Folding::new(),
+        }
+    }
+
+    fn empty() -> Self {
+        Self::new(Buffer::empty())
+    }
 }
 
 /// A cursor with an optional selection anchor. The cursor is the moving end.
@@ -143,6 +175,20 @@ pub struct Core {
     pub folding: Folding,
     /// Plugin-managed windows.
     pub windows: WindowManager,
+    /// Documents owned by editor windows, keyed by window id. The focused
+    /// document is loaded into the fields above and is not present here.
+    pub(crate) window_documents: HashMap<u32, Document>,
+    /// Saved root document while an editor window is focused.
+    pub(crate) root_document: Option<Document>,
+    /// Window id whose document is currently loaded above; `None` means root.
+    pub(crate) current_document: Option<u32>,
+    /// Drawable width/height of the current document (window content or root).
+    pub(crate) view_width: u16,
+    pub(crate) view_height: u16,
+    /// Editor windows waiting for their built-in plugin callbacks to be attached.
+    pub(crate) pending_editor_windows: Vec<u32>,
+    /// Windows waiting for their plugin `on_close` callback before removal.
+    pub(crate) pending_window_closes: Vec<u32>,
     /// Whether the user has already confirmed quitting with unsaved changes.
     pub quit_armed: bool,
     /// Whether the user asked to quit.
@@ -175,11 +221,223 @@ impl Core {
             search: SearchState::default(),
             folding: Folding::new(),
             windows: WindowManager::new(),
+            window_documents: HashMap::new(),
+            root_document: None,
+            current_document: None,
+            view_width: 80,
+            view_height: 23,
+            pending_editor_windows: Vec::new(),
+            pending_window_closes: Vec::new(),
             quit_armed: false,
             should_quit: false,
             width: 80,
             height: 24,
         }
+    }
+
+    // --- Document contexts ----------------------------------------------
+
+    /// Move the current document fields into their stored slot.
+    fn save_current_document(&mut self) {
+        let document = self.take_document();
+        match self.current_document {
+            None => self.root_document = Some(document),
+            Some(id) => {
+                if self.window(id).is_some() {
+                    self.window_documents.insert(id, document);
+                }
+            }
+        }
+    }
+
+    fn take_document(&mut self) -> Document {
+        let document = Document {
+            buffer: std::mem::replace(&mut self.buffer, Buffer::empty()),
+            scroll: self.scroll,
+            hscroll: self.hscroll,
+            status: self.status.take(),
+            cursors: std::mem::take(&mut self.cursors),
+            history: std::mem::replace(&mut self.history, History::new(Vec::new())),
+            search: std::mem::take(&mut self.search),
+            folding: std::mem::replace(&mut self.folding, Folding::new()),
+        };
+        self.scroll = 0;
+        self.hscroll = 0;
+        document
+    }
+
+    fn apply_document(&mut self, document: Document) {
+        self.buffer = document.buffer;
+        self.scroll = document.scroll;
+        self.hscroll = document.hscroll;
+        self.status = document.status;
+        self.cursors = document.cursors;
+        self.history = document.history;
+        self.search = document.search;
+        self.folding = document.folding;
+        self.sync_primary();
+    }
+
+    /// Switch the editable fields to the root document (`None`) or a window
+    /// document. Focus metadata is intentionally separate so plugin callbacks
+    /// can control exactly when the context changes.
+    pub fn switch_document(&mut self, target: Option<u32>) {
+        let target = match target {
+            Some(id) if self.window_has_document(id) => Some(id),
+            Some(_) => None,
+            None => None,
+        };
+        if target == self.current_document {
+            self.update_view_size();
+            return;
+        }
+        self.save_current_document();
+        let document = match target {
+            None => self.root_document.take().unwrap_or_else(Document::empty),
+            Some(id) => self
+                .window_documents
+                .remove(&id)
+                .unwrap_or_else(Document::empty),
+        };
+        self.apply_document(document);
+        self.current_document = target;
+        self.update_view_size();
+    }
+
+    /// Load the document for the currently focused editor window, or the root
+    /// document when no editor window is focused.
+    pub fn sync_to_focus(&mut self) {
+        let target = self
+            .focused_window_id()
+            .filter(|id| self.window_has_document(*id));
+        self.switch_document(target);
+    }
+
+    pub fn window_has_document(&self, id: u32) -> bool {
+        self.current_document == Some(id) || self.window_documents.contains_key(&id)
+    }
+
+    pub fn document_buffer(&self, id: u32) -> Option<&Buffer> {
+        if self.current_document == Some(id) {
+            Some(&self.buffer)
+        } else {
+            self.window_documents.get(&id).map(|doc| &doc.buffer)
+        }
+    }
+
+    /// Buffer for any pane: `None` is the root editor.
+    pub fn pane_buffer(&self, pane: Option<u32>) -> Option<&Buffer> {
+        match pane {
+            None => {
+                if self.current_document.is_none() {
+                    Some(&self.buffer)
+                } else {
+                    self.root_document.as_ref().map(|doc| &doc.buffer)
+                }
+            }
+            Some(id) => self.document_buffer(id),
+        }
+    }
+
+    pub fn window_dirty(&self, id: u32) -> bool {
+        self.document_buffer(id).is_some_and(|buffer| buffer.dirty)
+    }
+
+    pub fn window_display_title(&self, id: u32) -> Option<String> {
+        self.pane_display_title(Some(id))
+    }
+
+    pub fn pane_display_title(&self, pane: Option<u32>) -> Option<String> {
+        let buffer = self.pane_buffer(pane)?;
+        let name = buffer_name(buffer);
+        Some(if buffer.dirty {
+            format!("{name} ●")
+        } else {
+            name
+        })
+    }
+
+    pub(crate) fn update_view_size(&mut self) {
+        let root = self.root_content_rect();
+        let (width, height) = match self.current_document {
+            Some(id) => self
+                .pane_content_rect(Some(id))
+                .map(|content| (content.width, content.height))
+                .unwrap_or((root.width, root.height)),
+            None => (root.width, root.height),
+        };
+        self.view_width = width;
+        self.view_height = height;
+    }
+
+    /// Create a new tiled editor window with its own document and return its id.
+    pub fn open_editor_window(
+        &mut self,
+        buffer: Buffer,
+        direction: SplitDirection,
+        before: bool,
+    ) -> u32 {
+        let title = buffer_name(&buffer);
+        let id = self.create_window(title, direction, before);
+        let mut document = Document::new(buffer);
+        document.folding.enabled = self.folding.enabled;
+        self.window_documents.insert(id, document);
+        self.pending_editor_windows.push(id);
+        id
+    }
+
+    pub fn take_pending_editor_windows(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_editor_windows)
+    }
+
+    /// Ask the application to run a window's `on_close` callback and remove it.
+    pub fn request_close_window(&mut self, id: u32) {
+        if !self.pending_window_closes.contains(&id) {
+            self.pending_window_closes.push(id);
+        }
+    }
+
+    pub fn take_pending_window_closes(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_window_closes)
+    }
+
+    pub fn find_editor_window(&self, path: &str) -> Option<u32> {
+        if self.current_document.is_some() && self.buffer.path.as_deref() == Some(path) {
+            return self.current_document;
+        }
+        self.window_documents
+            .iter()
+            .find(|(_, doc)| doc.buffer.path.as_deref() == Some(path))
+            .map(|(id, _)| *id)
+    }
+
+    pub fn current_document_id(&self) -> Option<u32> {
+        self.current_document
+    }
+
+    pub fn root_path(&self) -> Option<&str> {
+        if self.current_document.is_none() {
+            self.buffer.path.as_deref()
+        } else {
+            self.root_document
+                .as_ref()
+                .and_then(|doc| doc.buffer.path.as_deref())
+        }
+    }
+
+    /// Whether any document (root or window) has unsaved changes.
+    pub fn any_dirty(&self) -> bool {
+        if self.buffer.dirty {
+            return true;
+        }
+        if self
+            .root_document
+            .as_ref()
+            .is_some_and(|doc| doc.buffer.dirty)
+        {
+            return true;
+        }
+        self.window_documents.values().any(|doc| doc.buffer.dirty)
     }
 
     /// The configured tab width (number of spaces inserted by Tab).
@@ -212,11 +470,12 @@ impl Core {
         self.width = width;
         self.height = height;
         self.clamp_windows();
+        self.update_view_size();
     }
 
-    /// Rows available for text (everything above the status line).
+    /// Rows available for the active document's text area.
     pub fn text_height(&self) -> usize {
-        self.height.saturating_sub(1) as usize
+        self.view_height as usize
     }
 
     // --- Cursor helpers --------------------------------------------------
@@ -629,7 +888,7 @@ impl Core {
 
     /// Handle Ctrl+Q: quit, or arm a confirmation if there are unsaved changes.
     pub fn handle_quit(&mut self) {
-        if self.buffer.dirty && !self.quit_armed {
+        if self.any_dirty() && !self.quit_armed {
             self.quit_armed = true;
             self.status = Some(Status {
                 text: "Unsaved changes — press Ctrl+Q again to quit, Ctrl+S to save".into(),
@@ -660,6 +919,26 @@ impl Core {
             },
         };
         self.status = Some(status);
+    }
+
+    /// Save every dirty document. Returns `(saved_count, errors)`.
+    pub fn save_all(&mut self) -> (usize, Vec<String>) {
+        let mut saved = 0;
+        let mut errors = Vec::new();
+        if save_document(&mut self.buffer, &mut self.history, &mut errors) {
+            saved += 1;
+        }
+        if let Some(document) = self.root_document.as_mut() {
+            if save_document(&mut document.buffer, &mut document.history, &mut errors) {
+                saved += 1;
+            }
+        }
+        for document in self.window_documents.values_mut() {
+            if save_document(&mut document.buffer, &mut document.history, &mut errors) {
+                saved += 1;
+            }
+        }
+        (saved, errors)
     }
 
     // --- Multi-cursor editing -------------------------------------------
@@ -1165,7 +1444,7 @@ impl Core {
         }
         self.clamp_scroll();
 
-        let view_width = text_width(self.width, self.buffer.line_count()) as usize;
+        let view_width = text_width(self.view_width, self.buffer.line_count()) as usize;
         if view_width > 0 {
             if self.buffer.col < self.hscroll {
                 self.hscroll = self.buffer.col;
@@ -1177,6 +1456,33 @@ impl Core {
 }
 
 // --- Geometry helpers shared by the core and the plugin API --------------
+
+/// Save one stored document if it is dirty. Returns whether it was written.
+fn save_document(buffer: &mut Buffer, history: &mut History, errors: &mut Vec<String>) -> bool {
+    if !buffer.dirty {
+        return false;
+    }
+    match buffer.save() {
+        Ok(()) => {
+            history.mark_saved_lines(buffer.snapshot_lines());
+            true
+        }
+        Err(e) => {
+            errors.push(format!("{}: {e}", buffer_name(buffer)));
+            false
+        }
+    }
+}
+
+/// File name shown in window titles and the status line.
+pub fn buffer_name(buffer: &Buffer) -> String {
+    buffer
+        .path
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "[No Name]".to_string())
+}
 
 /// Rows available for text given the full terminal height.
 pub fn text_height(full_height: u16) -> u16 {

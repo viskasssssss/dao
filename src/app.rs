@@ -12,11 +12,13 @@ use crossterm::event::{
 use ratatui::backend::Backend;
 use ratatui::Terminal;
 
+use crate::buffer::Buffer;
 use crate::core::{Core, Prompt, Status};
 use crate::plugin::Host;
 use crate::render::{Op, WindowFrame};
 use crate::search::SearchMode;
 use crate::ui;
+use crate::windows::{SplitDirection, WindowDirection};
 
 /// Top-level editor state. The document lives in [`Core`], which is shared with
 /// the Luau API; the host owns the plugin VM.
@@ -27,25 +29,30 @@ pub struct App {
     ops: Vec<Op>,
     /// Cursor position requested by plugins for the current frame.
     cursor: Option<(u16, u16)>,
-    /// Draw output for each plugin window in the current frame.
+    /// Draw output for each tiled window in the current frame.
     window_frames: Vec<WindowFrame>,
-    /// Window that is receiving a drag/up sequence started inside its content.
-    mouse_capture: Option<u32>,
+    /// Pane receiving a drag/up sequence started inside its content.
+    mouse_capture: Option<Option<u32>>,
+    /// Waiting for the key after Ctrl+W.
+    window_prefix: bool,
     /// Last left click: (time, column, row, count) for double/triple click.
     last_click: Option<(Instant, u16, u16, u8)>,
 }
 
 impl App {
     pub fn new(core: Rc<RefCell<Core>>, host: Host) -> Self {
-        App {
+        let app = App {
             core,
             host,
             ops: Vec::new(),
             cursor: None,
             window_frames: Vec::new(),
             mouse_capture: None,
+            window_prefix: false,
             last_click: None,
-        }
+        };
+        app.attach_pending_editor_windows();
+        app
     }
 
     /// Run until the user quits.
@@ -55,10 +62,20 @@ impl App {
                 break;
             }
             let size = terminal.size()?;
-            self.core.borrow_mut().set_geometry(size.width, size.height);
+            {
+                let mut core = self.core.borrow_mut();
+                core.set_geometry(size.width, size.height);
+                core.sync_to_focus();
+            }
+            self.attach_pending_editor_windows();
+            self.drain_pending_window_closes();
 
-            // Let plugins render the frame.
-            match self.host.dispatch_render(size.width, size.height) {
+            // Background plugins always render the root document pane.
+            self.core.borrow_mut().switch_document(None);
+            let root = self.core.borrow().root_content_rect();
+            let root_width = root.width.max(1);
+            let root_height = root.height.max(1);
+            match self.host.dispatch_render(root_width, root_height) {
                 Ok((ops, cursor)) => {
                     self.ops = ops;
                     self.cursor = cursor;
@@ -69,10 +86,12 @@ impl App {
                     self.cursor = None;
                 }
             }
+            self.core.borrow_mut().sync_to_focus();
 
             // Plugin windows render after the background plugins so they sit on
             // top, in bottom-to-top z-order.
             self.window_frames = self.render_windows();
+            self.core.borrow_mut().sync_to_focus();
 
             // Draw. The status line is core-owned and always drawn last so it
             // stays on top of whatever plugins produced.
@@ -97,30 +116,108 @@ impl App {
         Ok(())
     }
 
-    /// Run every window's `on_render` hook and collect their draw output.
-    fn render_windows(&self) -> Vec<WindowFrame> {
-        let windows: Vec<(u32, u16, u16)> = {
+    /// Attach the built-in editor callbacks to windows opened by DScript.
+    fn attach_pending_editor_windows(&self) {
+        let ids = self.core.borrow_mut().take_pending_editor_windows();
+        for id in ids {
+            if self.core.borrow().window(id).is_none() {
+                continue;
+            }
+            match self.host.attach_editor_window(id) {
+                Ok(true) => {}
+                Ok(false) => {}
+                Err(e) => log_error(&format!("window {id} attach"), &e),
+            }
+        }
+    }
+
+    /// Run `on_close` for windows that DScript asked to close, then remove them.
+    fn drain_pending_window_closes(&self) {
+        let ids = self.core.borrow_mut().take_pending_window_closes();
+        for id in ids {
+            if self.core.borrow().window(id).is_none() {
+                continue;
+            }
+            if let Err(e) = self.host.close_window(id) {
+                log_error(&format!("window {id} close"), &e);
+            }
+            self.core.borrow_mut().close_window(id);
+        }
+        self.core.borrow_mut().sync_to_focus();
+    }
+
+    /// Run every window pane's `on_render` hook and collect draw output.
+    fn render_windows(&mut self) -> Vec<WindowFrame> {
+        let panes: Vec<(u32, u16, u16)> = {
             let core = self.core.borrow();
-            core.windows()
-                .iter()
-                .map(|window| {
-                    let content = core.content_rect(window);
-                    (window.id, content.width, content.height)
+            core.panes()
+                .panes
+                .into_iter()
+                .filter_map(|pane| {
+                    let id = pane.id?;
+                    Some((id, pane.content.width, pane.content.height))
                 })
                 .collect()
         };
 
         let mut frames = Vec::new();
-        for (id, width, height) in windows {
+        for (id, width, height) in panes {
             if width == 0 || height == 0 {
                 continue;
             }
+
+            // Editor panes render their own document; plugin panes render
+            // against the focused document.
+            let target = {
+                let core = self.core.borrow();
+                if core.window_has_document(id) {
+                    Some(id)
+                } else {
+                    core.current_document_id()
+                }
+            };
+            self.core.borrow_mut().switch_document(target);
+
             match self.host.dispatch_window_render(id, width, height) {
-                Ok((ops, cursor)) => frames.push(WindowFrame { id, ops, cursor }),
+                Ok((ops, cursor)) => frames.push(WindowFrame {
+                    id: Some(id),
+                    ops,
+                    cursor,
+                }),
                 Err(e) => log_error(&format!("window {id} render"), &e),
             }
+            self.core.borrow_mut().sync_to_focus();
         }
         frames
+    }
+
+    /// Close the focused window, refusing when an editor window is dirty.
+    fn close_focused_window(&mut self, force: bool) {
+        let Some(id) = self.core.borrow().focused_window_id() else {
+            self.core.borrow_mut().status = Some(Status {
+                text: "No window to close".to_string(),
+                is_error: true,
+            });
+            return;
+        };
+
+        if !force && self.core.borrow().window_dirty(id) {
+            self.core.borrow_mut().status = Some(Status {
+                text: "Unsaved changes — save first, or use close!".to_string(),
+                is_error: true,
+            });
+            return;
+        }
+
+        if let Err(e) = self.host.close_window(id) {
+            log_error(&format!("window {id} close"), &e);
+        }
+        self.core.borrow_mut().close_window(id);
+        self.core.borrow_mut().sync_to_focus();
+        self.core.borrow_mut().status = Some(Status {
+            text: "Closed window".to_string(),
+            is_error: false,
+        });
     }
 
     /// Handle one terminal event. Returns `false` when the app should exit.
@@ -168,6 +265,12 @@ impl App {
             return;
         }
 
+        if self.window_prefix {
+            self.window_prefix = false;
+            self.handle_window_prefix(key);
+            return;
+        }
+
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let is_quit = ctrl && matches!(key.code, KeyCode::Char('q'));
@@ -182,10 +285,14 @@ impl App {
         let focused = self.core.borrow().focused_window_id();
         if let Some(id) = focused {
             match self.host.dispatch_window_key(id, &key) {
-                Ok(true) => return,
+                Ok(true) => {
+                    self.core.borrow_mut().sync_to_focus();
+                    return;
+                }
                 Ok(false) => {}
                 Err(e) => log_error(&format!("window {id} key"), &e),
             }
+            self.core.borrow_mut().sync_to_focus();
         }
 
         // Esc collapses extra cursors back to the primary one.
@@ -226,8 +333,36 @@ impl App {
             self.core.borrow_mut().handle_quit();
             return;
         }
-        if ctrl && matches!(key.code, KeyCode::Char('s')) {
+        if ctrl && shift && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            let (saved, errors) = self.core.borrow_mut().save_all();
+            self.core.borrow_mut().status = Some(Status {
+                text: if !errors.is_empty() {
+                    format!("Saved {saved}; failed: {}", errors.join("; "))
+                } else if saved == 0 {
+                    "No changes to save".to_string()
+                } else {
+                    format!("Saved {saved} document(s)")
+                },
+                is_error: !errors.is_empty(),
+            });
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
             self.core.borrow_mut().handle_save();
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+            self.new_empty_window(SplitDirection::Horizontal);
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W')) {
+            self.window_prefix = true;
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            let backwards = shift || matches!(key.code, KeyCode::BackTab);
+            self.core.borrow_mut().cycle_windows(backwards);
+            self.core.borrow_mut().sync_to_focus();
             return;
         }
 
@@ -348,6 +483,75 @@ impl App {
             self.core.borrow_mut().handle_default(&key);
         }
         self.core.borrow_mut().ensure_cursor_visible();
+    }
+
+    fn handle_window_prefix(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Char('h') | KeyCode::Left => self.focus_direction(WindowDirection::Left),
+            KeyCode::Char('j') | KeyCode::Down => self.focus_direction(WindowDirection::Down),
+            KeyCode::Char('k') | KeyCode::Up => self.focus_direction(WindowDirection::Up),
+            KeyCode::Char('l') | KeyCode::Right => self.focus_direction(WindowDirection::Right),
+            KeyCode::Char('w') => {
+                self.core.borrow_mut().cycle_windows(false);
+                self.core.borrow_mut().sync_to_focus();
+            }
+            KeyCode::Char('W') => {
+                self.core.borrow_mut().cycle_windows(true);
+                self.core.borrow_mut().sync_to_focus();
+            }
+            KeyCode::Char('c') => self.close_focused_window(false),
+            KeyCode::Char('o') => self.only_focused_window(),
+            KeyCode::Char('=') => {
+                self.core.borrow_mut().status = Some(Status {
+                    text: "Windows are equal".to_string(),
+                    is_error: false,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn focus_direction(&mut self, direction: WindowDirection) {
+        if self.core.borrow_mut().focus_direction(direction) {
+            self.core.borrow_mut().sync_to_focus();
+        }
+    }
+
+    fn new_empty_window(&mut self, direction: SplitDirection) {
+        let id = self
+            .core
+            .borrow_mut()
+            .open_editor_window(Buffer::empty(), direction, true);
+        self.core.borrow_mut().focus_window(id);
+        self.core.borrow_mut().sync_to_focus();
+        self.core.borrow_mut().status = Some(Status {
+            text: "New window".to_string(),
+            is_error: false,
+        });
+    }
+
+    fn only_focused_window(&mut self) {
+        let keep = self.core.borrow().focused_window_id();
+        let ids: Vec<u32> = self
+            .core
+            .borrow()
+            .windows()
+            .iter()
+            .map(|window| window.id)
+            .filter(|id| Some(*id) != keep)
+            .collect();
+        for id in ids {
+            if let Err(e) = self.host.close_window(id) {
+                log_error(&format!("window {id} close"), &e);
+            }
+        }
+        self.core.borrow_mut().only_window(keep);
+        self.core.borrow_mut().sync_to_focus();
+        self.core.borrow_mut().status = Some(Status {
+            text: "Only window".to_string(),
+            is_error: false,
+        });
     }
 
     /// Handle a key while the command prompt is open.
@@ -485,6 +689,8 @@ impl App {
             let mut core = self.core.borrow_mut();
             crate::script::run(&source, &mut core)
         };
+        self.core.borrow_mut().sync_to_focus();
+        self.drain_pending_window_closes();
 
         if let Err(e) = result {
             // Keep the prompt open so the user can fix the command.
@@ -499,7 +705,7 @@ impl App {
     }
 
     fn handle_mouse(&mut self, m: MouseEvent) {
-        // Prompts overlay the status line; ignore mouse while one is open.
+        // Prompts overlay the command line; ignore mouse while one is open.
         if self.core.borrow().prompt.is_some() || self.core.borrow().search.open {
             return;
         }
@@ -515,73 +721,68 @@ impl App {
         let is_drag = matches!(m.kind, MouseEventKind::Drag(_));
         let is_up = matches!(m.kind, MouseEventKind::Up(_));
 
-        // Drag/up events stay captured by the window where the press began,
-        // even if the pointer moves outside it.
-        let pointer_window = self.core.borrow().window_at(m.column, m.row);
+        // Drag/up events stay captured by the pane where the press began.
+        let pointer_pane = self.core.borrow().window_at(m.column, m.row);
         let target = if is_drag || is_up {
-            self.mouse_capture.or(pointer_window)
+            self.mouse_capture.or(pointer_pane)
         } else {
-            pointer_window
+            pointer_pane
         };
 
-        if let Some(id) = target {
-            if is_down {
-                self.core.borrow_mut().focus_window(id);
+        let Some(pane) = target else {
+            self.mouse_capture = None;
+            return;
+        };
+
+        if is_down {
+            self.core.borrow_mut().focus_pane(pane);
+        }
+
+        let target_context = {
+            let core = self.core.borrow();
+            match pane {
+                Some(id) if core.window_has_document(id) => Some(id),
+                _ => None,
             }
+        };
+        self.core.borrow_mut().switch_document(target_context);
 
-            let content = {
-                let core = self.core.borrow();
-                core.window(id).map(|window| core.content_rect(window))
-            };
+        let content = self.core.borrow().pane_content_rect(pane);
+        if let Some(content) = content {
+            let inside_content = m.column >= content.x
+                && m.column < content.x + content.width
+                && m.row >= content.y
+                && m.row < content.y + content.height;
+            let captured = self.mouse_capture == Some(pane);
 
-            if let Some(content) = content {
-                let inside_content = m.column >= content.x
-                    && m.column < content.x + content.width
-                    && m.row >= content.y
-                    && m.row < content.y + content.height;
-                let captured = self.mouse_capture == Some(id);
-
-                if inside_content || captured {
-                    if is_down && inside_content {
-                        self.mouse_capture = Some(id);
-                    }
-                    let x = m.column as i64 - content.x as i64;
-                    let y = m.row as i64 - content.y as i64;
+            if inside_content || captured {
+                if is_down && inside_content {
+                    self.mouse_capture = Some(pane);
+                }
+                let x = m.column as i64 - content.x as i64;
+                let y = m.row as i64 - content.y as i64;
+                if let Some(id) = pane {
                     if let Err(e) = self.host.dispatch_window_mouse(id, &m, x, y, clicks) {
                         log_error(&format!("window {id} mouse"), &e);
                     }
-                    if is_up || self.core.borrow().window(id).is_none() {
-                        self.mouse_capture = None;
+                } else {
+                    let mut event = m;
+                    event.column = m.column.saturating_sub(content.x);
+                    event.row = m.row.saturating_sub(content.y);
+                    if let Err(e) = self.host.dispatch_mouse(&event, clicks) {
+                        log_error("mouse", &e);
                     }
                 }
-            } else {
-                self.mouse_capture = None;
+                if is_up || pane.is_some_and(|id| self.core.borrow().window(id).is_none()) {
+                    self.mouse_capture = None;
+                }
             }
-
-            // The window layer owns every mouse event over a window or one of
-            // its borders, even when the plugin declines it: the editor
-            // underneath must not receive clicks through a popup.
-            return;
-        }
-
-        // Clicking outside all windows returns focus to the editor.
-        if is_down {
+        } else {
             self.mouse_capture = None;
-            self.core.borrow_mut().focus_editor();
         }
 
-        let handled = match self.host.dispatch_mouse(&m, clicks) {
-            Ok(h) => h,
-            Err(e) => {
-                log_error("mouse", &e);
-                false
-            }
-        };
-        // A click or drag may move the cursor; keep it on screen. Wheel
-        // scrolling must not be undone, so only re-clamp on button events.
-        if handled && matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)) {
-            self.core.borrow_mut().ensure_cursor_visible();
-        }
+        self.core.borrow_mut().sync_to_focus();
+        self.core.borrow_mut().ensure_cursor_visible();
     }
 
     /// Track consecutive left clicks at (roughly) the same cell.
@@ -661,7 +862,7 @@ mod tests {
             return {
               on_load = function()
                 dao.windows.create({
-                  title = "W", x = 2, y = 2, width = 20, height = 8,
+                  title = "W",
                   on_key = function(k)
                     if k.code == "char" and k.char == "x" then
                       dao.status.set("window key", false)
@@ -695,7 +896,7 @@ mod tests {
             return {
               on_load = function()
                 dao.windows.create({
-                  title = "W", x = 5, y = 2, width = 20, height = 8,
+                  title = "W",
                   on_mouse = function(m)
                     dao.status.set(m.kind .. ":" .. m.x .. "," .. m.y .. ":" .. m.window, false)
                     return true
@@ -706,30 +907,89 @@ mod tests {
             "#,
         );
         let id = app.core.borrow().focused_window_id().unwrap();
+        let content = app.core.borrow().pane_content_rect(Some(id)).unwrap();
+        let root = app.core.borrow().pane_content_rect(None).unwrap();
 
-        // Content rect is (6, 3), so screen (7, 4) is content-relative (1, 1).
-        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 7, 4));
+        let point = (content.x + 1, content.y + 1);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            point.0,
+            point.1,
+        ));
         assert_eq!(
             app.core.borrow().status.as_ref().unwrap().text,
             format!("down:1,1:{id}")
         );
 
-        // Drags stay captured even after leaving the window.
-        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 30, 20));
+        // Drags stay captured even after leaving the pane.
+        let outside = (root.x + 2, root.y + 2);
+        let expected_x = outside.0 as i64 - content.x as i64;
+        let expected_y = outside.1 as i64 - content.y as i64;
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            outside.0,
+            outside.1,
+        ));
         assert_eq!(
             app.core.borrow().status.as_ref().unwrap().text,
-            format!("drag:24,17:{id}")
+            format!("drag:{expected_x},{expected_y}:{id}")
         );
         assert_eq!(app.core.borrow().focused_window_id(), Some(id));
 
-        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 30, 20));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            outside.0,
+            outside.1,
+        ));
         assert_eq!(
             app.core.borrow().status.as_ref().unwrap().text,
-            format!("up:24,17:{id}")
+            format!("up:{expected_x},{expected_y}:{id}")
         );
 
-        // Clicking outside focuses the editor again.
-        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 20));
+        // Clicking the root pane focuses the editor again.
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            root.x + 1,
+            root.y + 1,
+        ));
         assert_eq!(app.core.borrow().focused_window_id(), None);
+    }
+
+    #[test]
+    fn opening_files_switches_edit_context_and_keeps_history() {
+        let dir = std::env::temp_dir().join("dao-app-multiwindow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(&b, "two\n").unwrap();
+
+        let mut app = app_with("return {}");
+        crate::script::run(&format!("open {}", a.display()), &mut app.core.borrow_mut()).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::empty()));
+        assert_eq!(app.core.borrow().buffer.line(0), "Xone");
+
+        crate::script::run(&format!("open {}", b.display()), &mut app.core.borrow_mut()).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::empty()));
+        assert_eq!(app.core.borrow().buffer.line(0), "Ytwo");
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(app.core.borrow().buffer.line(0), "two");
+
+        // Ctrl+Tab cycles through the tiled panes in layout order:
+        // b, a, root.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+        assert_eq!(app.core.borrow().buffer.line(0), "Xone");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+        assert_eq!(app.core.borrow().buffer.line(0), "base");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+        assert_eq!(app.core.borrow().buffer.line(0), "two");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+        assert_eq!(app.core.borrow().buffer.line(0), "Xone");
+
+        // Save, then Ctrl+W c closes the focused window.
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()));
+        assert_eq!(app.core.borrow().window_count(), 1);
     }
 }

@@ -205,6 +205,111 @@ mod tests {
         assert_eq!(core.buffer.line(0), "one");
         assert_eq!(core.buffer.line(1), "two");
         assert_eq!((core.buffer.row, core.buffer.col), (0, 0));
+        assert_eq!(core.window_count(), 1);
+    }
+
+    #[test]
+    fn open_creates_windows_with_independent_history() {
+        let dir = std::env::temp_dir().join("dao-ds-multiwindow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(&b, "two\n").unwrap();
+
+        let mut core = core_with("root");
+        run_ok(&format!("open {}", a.display()), &mut core);
+        assert_eq!(core.window_count(), 1);
+        assert_eq!(core.buffer.line(0), "one");
+        run_ok("insert A", &mut core);
+        assert_eq!(core.buffer.line(0), "Aone");
+
+        run_ok(&format!("open {}", b.display()), &mut core);
+        assert_eq!(core.window_count(), 2);
+        assert_eq!(core.buffer.line(0), "two");
+        run_ok("insert B", &mut core);
+        assert_eq!(core.buffer.line(0), "Btwo");
+        run_ok("undo", &mut core);
+        assert_eq!(core.buffer.line(0), "two");
+
+        // Each window keeps its own document and undo history.
+        run_ok("window 1", &mut core);
+        assert_eq!(core.buffer.line(0), "Aone");
+        run_ok("undo", &mut core);
+        assert_eq!(core.buffer.line(0), "one");
+        assert_eq!(core.window_count(), 2);
+
+        run_ok("focus_editor", &mut core);
+        assert_eq!(core.buffer.line(0), "root");
+    }
+
+    #[test]
+    fn close_refuses_dirty_editor_window_without_force() {
+        let dir = std::env::temp_dir().join("dao-ds-close");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.txt");
+        std::fs::write(&path, "text\n").unwrap();
+
+        let mut core = core_with("");
+        run_ok(&format!("open {}", path.display()), &mut core);
+        run_ok("insert X", &mut core);
+        run_ok("close", &mut core);
+        assert_eq!(core.window_count(), 1);
+        assert!(core.status.as_ref().unwrap().is_error);
+
+        run_ok("close!", &mut core);
+        assert_eq!(core.window_count(), 0);
+    }
+
+    #[test]
+    fn save_all_and_open_deduplicate_paths() {
+        let dir = std::env::temp_dir().join("dao-ds-save-all");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(&b, "two\n").unwrap();
+
+        let mut core = core_with("root");
+        run_ok(&format!("open {}", a.display()), &mut core);
+        run_ok("insert A", &mut core);
+        run_ok(&format!("open {}", b.display()), &mut core);
+        run_ok("insert B", &mut core);
+        run_ok(&format!("open {}", a.display()), &mut core);
+        assert_eq!(core.window_count(), 2);
+        assert_eq!(core.buffer.line(0), "Aone");
+
+        run_ok("save_all", &mut core);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "Aone\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "Btwo\n");
+        assert!(!core.window_dirty(1));
+        assert!(!core.window_dirty(2));
+    }
+
+    #[test]
+    fn split_commands_tile_panes_and_wincmd_moves_focus() {
+        let dir = std::env::temp_dir().join("dao-ds-splits");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "beta\n").unwrap();
+
+        let mut core = core_with("root");
+        run_ok(&format!("open {}", a.display()), &mut core);
+        let a_id = core.focused_window_id().unwrap();
+        run_ok(&format!("vsplit {}", b.display()), &mut core);
+        let b_id = core.focused_window_id().unwrap();
+        assert_eq!(core.window_count(), 2);
+        assert_eq!(core.panes().panes.len(), 3);
+        assert_eq!(core.focused_window_id(), Some(b_id));
+
+        run_ok("wincmd l", &mut core);
+        assert_eq!(core.focused_window_id(), Some(a_id));
+        run_ok("wincmd j", &mut core);
+        assert_eq!(core.focused_window_id(), None);
+        run_ok("wincmd k", &mut core);
+        assert_ne!(core.focused_window_id(), None);
     }
 
     #[test]

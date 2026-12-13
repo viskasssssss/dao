@@ -223,4 +223,14 @@ function M.on_mouse(m)
   return false
 end
 
+-- DScript opens file windows through the core; attach this same renderer and
+-- mouse handling to each one. Input on a focused editor window falls through to
+-- the core's default editing, so no on_key hook is needed.
+function __dao_editor_attach(id)
+  __dao_windows[id] = {
+    on_render = M.on_render,
+    on_mouse = M.on_mouse,
+  }
+end
+
 return M

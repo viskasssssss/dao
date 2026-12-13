@@ -150,6 +150,24 @@ impl Host {
         Ok((c.ops.clone(), c.cursor))
     }
 
+    /// Attach the built-in editor plugin's window callbacks to an existing
+    /// editor window. Returns `false` when the built-in plugin is disabled.
+    pub fn attach_editor_window(&self, id: u32) -> LuaResult<bool> {
+        let attach: Option<Function> = self.lua.globals().get("__dao_editor_attach")?;
+        if let Some(attach) = attach {
+            attach.call::<()>(id as i64)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Run a window's `on_close` handler and forget its callbacks.
+    pub fn close_window(&self, id: u32) -> LuaResult<()> {
+        let close: Function = self.lua.globals().get("__dao_window_close")?;
+        close.call::<()>(id as i64)
+    }
+
     /// Offer a key to a focused window. Returns whether the window consumed it.
     pub fn dispatch_window_key(&self, id: u32, key: &KeyEvent) -> LuaResult<bool> {
         let t = self.key_table(key)?;
@@ -252,6 +270,7 @@ fn button_name(b: MouseButton) -> &'static str {
 mod tests {
     use super::*;
     use crate::buffer::Buffer;
+    use crate::windows::SplitDirection;
 
     fn host_with(source: &str) -> (Host, Rc<RefCell<Core>>) {
         let mut buffer = Buffer::empty();
@@ -532,7 +551,7 @@ mod tests {
             return {
               on_load = function()
                 id = dao.windows.create({
-                  title = "Console", x = 2, y = 1, width = 20, height = 8,
+                  title = "Console",
                   on_render = function(canvas)
                     canvas:text(0, 0, "window body")
                     canvas:set_cursor(2, 1)
@@ -600,31 +619,24 @@ mod tests {
             r##"
             return {
               on_render = function(canvas)
-                local a = dao.windows.create({ title = "A", x = 0, y = 0, width = 20, height = 8 })
-                local b = dao.windows.create({ title = "B", border = false })
+                local a = dao.windows.create({ title = "A", split = "horizontal" })
+                local b = dao.windows.create({ title = "B", split = "vertical" })
                 dao.windows.focus(a)
                 dao.windows.set_title(a, "AA")
-                dao.windows.move(a, 5, 2)
-                dao.windows.resize(a, 12, 4)
-                dao.windows.bring_to_front(b)
                 local list = dao.windows.list()
                 canvas:text(0, 0, tostring(dao.windows.count()) .. "|" .. tostring(dao.windows.focused())
-                  .. "|" .. list[1].title .. "|" .. list[2].x .. "|" .. tostring(list[2].focused))
+                  .. "|" .. list[1].title .. "|" .. tostring(list[2].focused))
               end,
             }
             "##,
         );
-        core.borrow_mut().set_geometry(40, 12);
+        core.borrow_mut().set_geometry(80, 24);
 
-        let (ops, _) = host.dispatch_render(40, 12).unwrap();
-        assert_eq!(ops[0].text, "2|1|AA|0|false", "{}", ops[0].text);
+        let (ops, _) = host.dispatch_render(80, 24).unwrap();
+        assert_eq!(ops[0].text, "2|1|AA|false", "{}", ops[0].text);
         let c = core.borrow();
-        let a = c.window(1).unwrap();
-        assert_eq!(a.title, "AA");
-        assert_eq!(
-            (a.rect.x, a.rect.y, a.rect.width, a.rect.height),
-            (5, 2, 12, 4)
-        );
+        assert_eq!(c.window(1).unwrap().title, "AA");
+        assert!(c.pane_content_rect(Some(1)).is_some());
         assert_eq!(c.focused_window_id(), Some(1));
     }
 
@@ -649,6 +661,34 @@ mod tests {
         );
 
         let (ops, _) = host.dispatch_render(40, 12).unwrap();
-        assert_eq!(ops[0].text, "nil|1|nil", "{}", ops[0].text);
+        assert_eq!(ops[0].text, "1|nil|1", "{}", ops[0].text);
+    }
+
+    #[test]
+    fn builtin_editor_renders_editor_windows() {
+        let (host, core) = host_with("return {}");
+        host.load_plugin(
+            "builtin/editor.luau",
+            include_str!("../plugins/editor.luau"),
+        )
+        .unwrap();
+
+        let mut buffer = Buffer::empty();
+        buffer.insert_str("window text");
+        let (id, width, height) = {
+            let mut core = core.borrow_mut();
+            let id = core.open_editor_window(buffer, SplitDirection::Horizontal, true);
+            core.switch_document(Some(id));
+            let content = core.pane_content_rect(Some(id)).unwrap();
+            (id, content.width, content.height)
+        };
+
+        assert!(host.attach_editor_window(id).unwrap());
+        let (ops, cursor) = host.dispatch_window_render(id, width, height).unwrap();
+        assert!(
+            ops.iter().any(|op| op.text.contains("window text")),
+            "{ops:?}"
+        );
+        assert!(cursor.is_some());
     }
 }

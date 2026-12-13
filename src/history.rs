@@ -60,6 +60,11 @@ impl History {
             saved_lines: lines,
         }
     }
+
+    /// Record an externally saved snapshot for a stored document.
+    pub fn mark_saved_lines(&mut self, lines: Vec<String>) {
+        self.saved_lines = lines;
+    }
 }
 
 impl Core {
@@ -150,7 +155,8 @@ impl Core {
         self.buffer.dirty = false;
     }
 
-    /// Forget all history (used when a new file is opened).
+    /// Forget all history (used when a document is replaced or reset).
+    #[allow(dead_code)]
     pub fn reset_history(&mut self) {
         self.history.undo.clear();
         self.history.redo.clear();

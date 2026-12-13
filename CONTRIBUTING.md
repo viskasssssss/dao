@@ -33,7 +33,7 @@ cargo build --release
 | Path | What lives here |
 | --- | --- |
 | `src/buffer.rs` | Document model and edit operations |
-| `src/core.rs` | Cursor, view, selection, prompt, options, default editing |
+| `src/core.rs` | Cursor, view, selection, prompt, options, documents, default editing |
 | `src/history.rs` | Undo/redo with word/pause coalescing |
 | `src/search.rs` | Find & replace state and matching |
 | `src/folding.rs` | Optional indentation folding + plugin-provided ranges |
@@ -42,8 +42,8 @@ cargo build --release
 | `src/script/` | DScript lexer, parser, and interpreter |
 | `src/plugin/` | Luau VM, dispatch, and the `dao` API |
 | `src/render.rs` | Shared draw operations produced by plugins |
-| `src/ui.rs` | Draws plugin output and windows plus the status line / prompt |
-| `src/windows.rs` | Plugin-managed window geometry, focus, and z-order |
+| `src/ui.rs` | Draws pane output, separators, status lines, and the command line |
+| `src/windows.rs` | Vim-style tiled split tree, focus, and pane geometry |
 | `src/plugins/` | Built-in Luau plugins (code rendering) |
 | `examples/` | Example plugins and a sample `~/.daorc` |
 
@@ -68,7 +68,7 @@ See `examples/plugins/hello.luau` for a complete example. Plugins can:
 - undo/redo with `dao.history.*`
 - search and replace with `dao.search.*`
 - manage cursors with `dao.cursors.*`
-- create and manage windows with `dao.windows.*` (geometry, focus, z-order,
+- create and manage tiled panes with `dao.windows.*` (`split`, focus, close,
   `on_render`/`on_key`/`on_mouse`/`on_close` callbacks)
 - provide fold ranges with `dao.folding.set_ranges(...)` (e.g. brace- or LSP-based)
 - run DScript with `dao.ds.run(source)` and inspect the returned error

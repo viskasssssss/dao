@@ -1,6 +1,6 @@
 //! Dao — a modern, simple terminal text editor with a Luau plugin system.
 //!
-//! Usage: `dao [FILE]`
+//! Usage: `dao [FILE...]`
 
 mod app;
 mod buffer;
@@ -58,6 +58,19 @@ fn main() -> io::Result<()> {
 
     // Shared editor model. Plugins receive a handle to this through the `dao` API.
     let core = Rc::new(RefCell::new(Core::new(buffer)));
+
+    // Extra command-line files open as tiled panes below the first file.
+    for path in args.iter().skip(1) {
+        let buffer = load_buffer(path)?;
+        core.borrow_mut().open_editor_window(
+            buffer,
+            crate::windows::SplitDirection::Horizontal,
+            false,
+        );
+    }
+    if args.len() > 1 {
+        core.borrow_mut().focus_editor();
+    }
 
     // Build the plugin VM and load plugins: built-in first, then user plugins.
     let host = Host::new(core.clone()).map_err(lua_to_io)?;
@@ -224,7 +237,7 @@ fn log_line(message: &str) {
 fn print_usage() {
     println!(
         "dao {} — a simple terminal text editor\n\n\
-         Usage: dao [FILE]\n\n\
+         Usage: dao [FILE...]\n\n\
          Keys:\n  \
          Arrows / Home / End / PgUp / PgDn   Move the cursor\n  \
          Enter                                New line\n  \
@@ -238,6 +251,13 @@ fn print_usage() {
          Alt+Up / Alt+Down                    Move line up / down\n  \
          Ctrl+P / Alt+X                       DScript command prompt\n  \
          Ctrl+S                               Save\n  \
+         Ctrl+Shift+S                         Save all windows\n  \
+         Ctrl+N                               New split window\n  \
+         Ctrl+W h/j/k/l                       Focus split left/down/up/right\n  \
+         Ctrl+W w                             Next split\n  \
+         Ctrl+W c                             Close focused split\n  \
+         Ctrl+W o                             Close other splits\n  \
+         Ctrl+Tab / Ctrl+Shift+Tab            Next / previous split\n  \
          Ctrl+Q                               Quit\n  \
          Esc                                  Collapse extra cursors\n\n\
          Find / replace:\n  \
@@ -245,7 +265,7 @@ fn print_usage() {
          Tab                                  Switch to the replacement field\n  \
          Esc                                  Close\n\n\
          Mouse:\n  \
-         Click                                Place the cursor\n  \
+         Click                                Focus a split / place the cursor\n  \
          Drag                                 Select text\n  \
          Double / triple click                Select word / line\n  \
          Alt+click                            Add a cursor\n  \
@@ -253,6 +273,7 @@ fn print_usage() {
          Scroll wheel                         Scroll the view\n\n\
          DScript:\n  \
          ~/.daorc runs automatically at startup; plugins can call dao.ds.run()\n  \
+         open/split FILE and vsplit FILE open tiled windows; wincmd h/j/k/l\n  \
          auto_indent and auto_close are on by default:\n  \
          set auto_indent off    set auto_close off\n  \
          folding is off by default; enable indentation folding with:\n  \

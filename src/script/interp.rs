@@ -4,8 +4,9 @@ use super::parser::{Expr, Stmt};
 use super::{run_depth, ScriptError};
 use crate::buffer::Buffer;
 use crate::core::{Core, Status};
+use crate::windows::{SplitDirection, WindowDirection};
 
-const HELP: &str = "commands: echo set goto insert newline backspace delete open save quit scroll clear source select select_all select_word select_line clear_selection copy cut paste undo redo find find_next find_prev replace clear_search cursor_add cursor_next cursor_clear duplicate_line move_line_up move_line_down fold_toggle help";
+const HELP: &str = "commands: echo set goto insert newline backspace delete open split vsplit new vnew save save_all quit close close! only wincmd windows window_next window_prev window focus_editor scroll clear source select select_all select_word select_line clear_selection copy cut paste undo redo find find_next find_prev replace clear_search cursor_add cursor_next cursor_clear duplicate_line move_line_up move_line_down fold_toggle help";
 
 /// Execute a list of statements. `depth` guards against `source` loops.
 pub fn exec(stmts: &[Stmt], core: &mut Core, depth: usize) -> Result<(), ScriptError> {
@@ -141,28 +142,10 @@ fn dispatch(
             core.edit_delete();
             Ok(())
         }
-        "open" => {
-            if args.is_empty() {
-                return Err(ScriptError::new(line, "usage: open <path>"));
-            }
-            let path = expand_path(&args.join(" "));
-            match Buffer::from_file(&path) {
-                Ok(buffer) => {
-                    core.buffer = buffer;
-                    core.scroll = 0;
-                    core.hscroll = 0;
-                    core.set_cursor(0, 0);
-                    core.invalidate_folds();
-                    core.reset_history();
-                    core.status = Some(Status {
-                        text: format!("Opened {path}"),
-                        is_error: false,
-                    });
-                    Ok(())
-                }
-                Err(e) => Err(ScriptError::new(line, format!("cannot open '{path}': {e}"))),
-            }
-        }
+        "open" | "split" => open_in_split(core, args, line, SplitDirection::Horizontal),
+        "vsplit" => open_in_split(core, args, line, SplitDirection::Vertical),
+        "new" => open_in_split(core, args, line, SplitDirection::Horizontal),
+        "vnew" => open_in_split(core, args, line, SplitDirection::Vertical),
         "save" => match core.buffer.save() {
             Ok(()) => {
                 core.mark_saved();
@@ -174,8 +157,192 @@ fn dispatch(
             }
             Err(e) => Err(ScriptError::new(line, format!("save failed: {e}"))),
         },
+        "save_all" => {
+            let (saved, errors) = core.save_all();
+            let text = if !errors.is_empty() {
+                if saved == 0 {
+                    format!("Save failed: {}", errors.join("; "))
+                } else {
+                    format!("Saved {saved}; failed: {}", errors.join("; "))
+                }
+            } else if saved == 0 {
+                "No changes to save".to_string()
+            } else {
+                format!("Saved {saved} document(s)")
+            };
+            core.status = Some(Status {
+                text,
+                is_error: !errors.is_empty(),
+            });
+            Ok(())
+        }
         "quit" => {
             core.handle_quit();
+            Ok(())
+        }
+        "close" | "close!" => {
+            let force = name == "close!";
+            let Some(id) = core.focused_window_id() else {
+                core.status = Some(Status {
+                    text: "No window to close".to_string(),
+                    is_error: true,
+                });
+                return Ok(());
+            };
+            if !force && core.window_dirty(id) {
+                core.status = Some(Status {
+                    text: "Unsaved changes — save first, or use close!".to_string(),
+                    is_error: true,
+                });
+                return Ok(());
+            }
+            if core.window_has_document(id) {
+                core.close_window(id);
+                core.sync_to_focus();
+            } else {
+                core.request_close_window(id);
+            }
+            core.status = Some(Status {
+                text: "Closed window".to_string(),
+                is_error: false,
+            });
+            Ok(())
+        }
+        "windows" => {
+            if core.window_count() == 0 {
+                core.status = Some(Status {
+                    text: "No windows".to_string(),
+                    is_error: false,
+                });
+                return Ok(());
+            }
+            let focused = core.focused_window_id();
+            let list: Vec<String> = core
+                .windows()
+                .iter()
+                .map(|window| {
+                    let title = core
+                        .window_display_title(window.id)
+                        .unwrap_or_else(|| window.title.clone());
+                    let marker = if focused == Some(window.id) { "*" } else { "" };
+                    format!("{marker}#{} {title}", window.id)
+                })
+                .collect();
+            core.status = Some(Status {
+                text: list.join(" | "),
+                is_error: false,
+            });
+            Ok(())
+        }
+        "window" => {
+            if args.is_empty() {
+                return Err(ScriptError::new(line, "usage: window <id>"));
+            }
+            let id = parse_usize(&args[0], line, "window id")? as u32;
+            if !core.focus_window(id) {
+                return Err(ScriptError::new(line, format!("no window with id {id}")));
+            }
+            core.sync_to_focus();
+            Ok(())
+        }
+        "window_next" => {
+            core.cycle_windows(false);
+            core.sync_to_focus();
+            Ok(())
+        }
+        "window_prev" => {
+            core.cycle_windows(true);
+            core.sync_to_focus();
+            Ok(())
+        }
+        "focus_editor" => {
+            core.focus_editor();
+            core.sync_to_focus();
+            Ok(())
+        }
+        "only" => {
+            let keep = core.focused_window_id();
+            core.only_window(keep);
+            core.sync_to_focus();
+            core.status = Some(Status {
+                text: "Only window".to_string(),
+                is_error: false,
+            });
+            Ok(())
+        }
+        "wincmd" => {
+            if args.is_empty() {
+                return Err(ScriptError::new(
+                    line,
+                    "usage: wincmd h|j|k|l|w|W|c|o|=|s|v",
+                ));
+            }
+            match args[0].as_str() {
+                "h" | "left" => {
+                    if !core.focus_direction(WindowDirection::Left) {
+                        core.status = Some(Status {
+                            text: "No window to the left".to_string(),
+                            is_error: true,
+                        });
+                    } else {
+                        core.sync_to_focus();
+                    }
+                }
+                "j" | "down" => {
+                    if !core.focus_direction(WindowDirection::Down) {
+                        core.status = Some(Status {
+                            text: "No window below".to_string(),
+                            is_error: true,
+                        });
+                    } else {
+                        core.sync_to_focus();
+                    }
+                }
+                "k" | "up" => {
+                    if !core.focus_direction(WindowDirection::Up) {
+                        core.status = Some(Status {
+                            text: "No window above".to_string(),
+                            is_error: true,
+                        });
+                    } else {
+                        core.sync_to_focus();
+                    }
+                }
+                "l" | "right" => {
+                    if !core.focus_direction(WindowDirection::Right) {
+                        core.status = Some(Status {
+                            text: "No window to the right".to_string(),
+                            is_error: true,
+                        });
+                    } else {
+                        core.sync_to_focus();
+                    }
+                }
+                "w" => {
+                    core.cycle_windows(false);
+                    core.sync_to_focus();
+                }
+                "W" => {
+                    core.cycle_windows(true);
+                    core.sync_to_focus();
+                }
+                "c" => dispatch("close", &[], line, core, depth)?,
+                "o" => dispatch("only", &[], line, core, depth)?,
+                "=" => {
+                    core.status = Some(Status {
+                        text: "Windows are equal".to_string(),
+                        is_error: false,
+                    });
+                }
+                "s" => open_in_split(core, &[], line, SplitDirection::Horizontal)?,
+                "v" => open_in_split(core, &[], line, SplitDirection::Vertical)?,
+                other => {
+                    return Err(ScriptError::new(
+                        line,
+                        format!("unknown wincmd command '{other}'"),
+                    ))
+                }
+            }
             Ok(())
         }
         "scroll" => {
@@ -408,6 +575,66 @@ fn dispatch(
         }
         other => Err(ScriptError::new(line, format!("unknown command '{other}'"))),
     }
+}
+
+fn open_in_split(
+    core: &mut Core,
+    args: &[String],
+    line: usize,
+    direction: SplitDirection,
+) -> Result<(), ScriptError> {
+    let path = if args.is_empty() {
+        None
+    } else {
+        Some(expand_path(&args.join(" ")))
+    };
+
+    if let Some(path) = &path {
+        if core.root_path() == Some(path.as_str()) {
+            core.focus_editor();
+            core.sync_to_focus();
+            core.status = Some(Status {
+                text: format!("Already open: {path}"),
+                is_error: false,
+            });
+            return Ok(());
+        }
+        if let Some(id) = core.find_editor_window(path) {
+            core.focus_window(id);
+            core.sync_to_focus();
+            core.status = Some(Status {
+                text: format!("Already open: {path}"),
+                is_error: false,
+            });
+            return Ok(());
+        }
+    }
+
+    let buffer = match &path {
+        Some(path) => match Buffer::from_file(path) {
+            Ok(buffer) => buffer,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut buffer = Buffer::empty();
+                buffer.path = Some(path.clone());
+                buffer
+            }
+            Err(e) => return Err(ScriptError::new(line, format!("cannot open '{path}': {e}"))),
+        },
+        None => Buffer::empty(),
+    };
+
+    let title = crate::core::buffer_name(&buffer);
+    let id = core.open_editor_window(buffer, direction, true);
+    core.focus_window(id);
+    core.sync_to_focus();
+    core.status = Some(Status {
+        text: match &path {
+            Some(path) => format!("Opened {path}"),
+            None => format!("New window: {title}"),
+        },
+        is_error: false,
+    });
+    Ok(())
 }
 
 fn parse_usize(value: &str, line: usize, what: &str) -> Result<usize, ScriptError> {

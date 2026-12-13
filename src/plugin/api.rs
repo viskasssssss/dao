@@ -14,6 +14,7 @@ use ratatui::style::Color;
 
 use crate::core::{self, Core};
 use crate::render::{Op, StyleSpec};
+use crate::windows::SplitDirection;
 
 /// Install the global `dao` table and its functions.
 pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
@@ -331,11 +332,8 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
             "create",
             lua.create_function(move |lua, opts: Option<Table>| -> LuaResult<i64> {
                 let mut title = "Window".to_string();
-                let mut border = true;
-                let mut x = None;
-                let mut y = None;
-                let mut width = None;
-                let mut height = None;
+                let mut direction = SplitDirection::Horizontal;
+                let mut before = true;
                 let mut on_render = None;
                 let mut on_key = None;
                 let mut on_mouse = None;
@@ -345,45 +343,27 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
                     if let Value::String(s) = opts.raw_get::<Value>("title")? {
                         title = s.to_string_lossy();
                     }
-                    if let Value::Boolean(b) = opts.raw_get::<Value>("border")? {
-                        border = b;
-                    }
-                    let number = |key: &str| -> Option<i64> {
-                        match opts.raw_get::<Value>(key) {
-                            Ok(Value::Integer(n)) => Some(n),
-                            Ok(Value::Number(n)) => Some(n as i64),
-                            _ => None,
+                    if let Value::String(s) = opts.raw_get::<Value>("split")? {
+                        if matches!(s.to_string_lossy().as_str(), "v" | "vert" | "vertical") {
+                            direction = SplitDirection::Vertical;
                         }
-                    };
+                    }
+                    if let Value::Boolean(b) = opts.raw_get::<Value>("before")? {
+                        before = b;
+                    }
                     let function = |key: &str| -> Option<Function> {
                         match opts.raw_get::<Value>(key) {
                             Ok(Value::Function(f)) => Some(f),
                             _ => None,
                         }
                     };
-                    x = number("x");
-                    y = number("y");
-                    width = number("width");
-                    height = number("height");
                     on_render = function("on_render");
                     on_key = function("on_key");
                     on_mouse = function("on_mouse");
                     on_close = function("on_close");
                 }
 
-                let rect = match (x, y, width, height) {
-                    (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => {
-                        Some(ratatui::layout::Rect::new(
-                            x.max(0) as u16,
-                            y.max(0) as u16,
-                            w as u16,
-                            h as u16,
-                        ))
-                    }
-                    _ => None,
-                };
-
-                let id = c.borrow_mut().create_window(title, rect, border);
+                let id = c.borrow_mut().create_window(title, direction, before);
 
                 let handlers = lua.create_table()?;
                 if let Some(f) = on_render {
@@ -473,12 +453,17 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
                 for (i, window) in core.windows().iter().enumerate() {
                     let t = lua.create_table()?;
                     t.set("id", window.id as i64)?;
-                    t.set("title", window.title.clone())?;
-                    t.set("x", window.rect.x as i64)?;
-                    t.set("y", window.rect.y as i64)?;
-                    t.set("width", window.rect.width as i64)?;
-                    t.set("height", window.rect.height as i64)?;
-                    t.set("border", window.border)?;
+                    t.set(
+                        "title",
+                        core.window_display_title(window.id)
+                            .unwrap_or_else(|| window.title.clone()),
+                    )?;
+                    let pane = core.pane_layout(Some(window.id));
+                    let rect = pane.map(|pane| pane.content).unwrap_or_default();
+                    t.set("x", rect.x as i64)?;
+                    t.set("y", rect.y as i64)?;
+                    t.set("width", rect.width as i64)?;
+                    t.set("height", rect.height as i64)?;
                     t.set("focused", core.focused_window_id() == Some(window.id))?;
                     arr.set(i + 1, t)?;
                 }
@@ -525,58 +510,10 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
     {
         let c = core.clone();
         windows.set(
-            "set_rect",
-            lua.create_function(move |_, (id, x, y, w, h): (i64, i64, i64, i64, i64)| {
-                c.borrow_mut().set_window_rect(
-                    id.max(0) as u32,
-                    ratatui::layout::Rect::new(
-                        x.max(0) as u16,
-                        y.max(0) as u16,
-                        w.max(1) as u16,
-                        h.max(1) as u16,
-                    ),
-                );
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let c = core.clone();
-        windows.set(
-            "move",
-            lua.create_function(move |_, (id, x, y): (i64, i64, i64)| {
-                c.borrow_mut().move_window(id.max(0) as u32, x, y);
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let c = core.clone();
-        windows.set(
-            "resize",
-            lua.create_function(move |_, (id, w, h): (i64, i64, i64)| {
-                c.borrow_mut().resize_window(id.max(0) as u32, w, h);
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let c = core.clone();
-        windows.set(
-            "bring_to_front",
-            lua.create_function(move |_, id: i64| {
-                c.borrow_mut().bring_to_front(id.max(0) as u32);
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let c = core.clone();
-        windows.set(
             "screen",
             lua.create_function(move |_, ()| {
                 let core = c.borrow();
-                Ok((core.width as i64, core.text_height() as i64))
+                Ok((core.width as i64, core::text_height(core.height) as i64))
             })?,
         )?;
     }
@@ -590,7 +527,7 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
             "size",
             lua.create_function(move |_, ()| {
                 let c = c.borrow();
-                Ok((c.width as i64, c.height as i64))
+                Ok((c.view_width as i64, c.view_height as i64))
             })?,
         )?;
     }
@@ -600,7 +537,7 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
             "text_size",
             lua.create_function(move |_, ()| {
                 let c = c.borrow();
-                Ok((c.width as i64, core::text_height(c.height) as i64))
+                Ok((c.view_width as i64, c.view_height as i64))
             })?,
         )?;
     }
@@ -619,7 +556,7 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
             "text_width",
             lua.create_function(move |_, ()| {
                 let c = c.borrow();
-                Ok(core::text_width(c.width, c.buffer.line_count()) as i64)
+                Ok(core::text_width(c.view_width, c.buffer.line_count()) as i64)
             })?,
         )?;
     }

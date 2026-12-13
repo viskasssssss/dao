@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use mlua::{Function, Lua, Result as LuaResult, Value};
+use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 
 use crate::core::Core;
 use crate::render::Op;
@@ -30,6 +30,7 @@ use crate::render::Op;
 /// separate from the Rust side so the dispatch policy is easy to read and change.
 const BOOTSTRAP: &str = r#"
 local plugins = {}
+__dao_windows = {}
 
 function __dao_register(p)
   if type(p) ~= "table" then
@@ -59,6 +60,29 @@ function __dao_mouse(mouse)
     if p.on_mouse and p.on_mouse(mouse) then return true end
   end
   return false
+end
+
+function __dao_window_render(id, canvas)
+  local h = __dao_windows[id]
+  if h and h.on_render then h.on_render(canvas) end
+end
+
+function __dao_window_key(id, key)
+  local h = __dao_windows[id]
+  if h and h.on_key then return h.on_key(key) end
+  return false
+end
+
+function __dao_window_mouse(id, mouse)
+  local h = __dao_windows[id]
+  if h and h.on_mouse then return h.on_mouse(mouse) end
+  return false
+end
+
+function __dao_window_close(id)
+  local h = __dao_windows[id]
+  __dao_windows[id] = nil
+  if h and h.on_close then h.on_close() end
 end
 "#;
 
@@ -99,6 +123,59 @@ impl Host {
 
     /// Offer a key press to the plugins. Returns whether one consumed it.
     pub fn dispatch_key(&self, key: &KeyEvent) -> LuaResult<bool> {
+        let t = self.key_table(key)?;
+        let f: Function = self.lua.globals().get("__dao_key")?;
+        f.call::<bool>(t)
+    }
+
+    /// Offer a mouse event to the plugins. `clicks` is the rapid-click count
+    /// (1 = single, 2 = double, 3 = triple) for button-down events.
+    pub fn dispatch_mouse(&self, m: &MouseEvent, clicks: u8) -> LuaResult<bool> {
+        let t = self.mouse_table(m, m.column as i64, m.row as i64, clicks)?;
+        let f: Function = self.lua.globals().get("__dao_mouse")?;
+        f.call::<bool>(t)
+    }
+
+    /// Render one plugin window's content into a fresh canvas.
+    pub fn dispatch_window_render(
+        &self,
+        id: u32,
+        width: u16,
+        height: u16,
+    ) -> LuaResult<(Vec<Op>, Option<(u16, u16)>)> {
+        let canvas = self.lua.create_userdata(api::Canvas::new(width, height))?;
+        let render: Function = self.lua.globals().get("__dao_window_render")?;
+        render.call::<()>((id as i64, canvas.clone()))?;
+        let c = canvas.borrow::<api::Canvas>()?;
+        Ok((c.ops.clone(), c.cursor))
+    }
+
+    /// Offer a key to a focused window. Returns whether the window consumed it.
+    pub fn dispatch_window_key(&self, id: u32, key: &KeyEvent) -> LuaResult<bool> {
+        let t = self.key_table(key)?;
+        let f: Function = self.lua.globals().get("__dao_window_key")?;
+        f.call::<bool>((id as i64, t))
+    }
+
+    /// Offer a mouse event to a window with content-relative coordinates.
+    /// Coordinates may be negative during a drag that leaves the content area.
+    pub fn dispatch_window_mouse(
+        &self,
+        id: u32,
+        m: &MouseEvent,
+        x: i64,
+        y: i64,
+        clicks: u8,
+    ) -> LuaResult<bool> {
+        let t = self.mouse_table(m, x, y, clicks)?;
+        t.set("window", id as i64)?;
+        t.set("screen_x", m.column as i64)?;
+        t.set("screen_y", m.row as i64)?;
+        let f: Function = self.lua.globals().get("__dao_window_mouse")?;
+        f.call::<bool>((id as i64, t))
+    }
+
+    fn key_table(&self, key: &KeyEvent) -> LuaResult<Table> {
         let t = self.lua.create_table()?;
         let (code, ch) = key_code_name(key.code);
         t.set("code", code)?;
@@ -108,29 +185,23 @@ impl Host {
         t.set("ctrl", key.modifiers.contains(KeyModifiers::CONTROL))?;
         t.set("alt", key.modifiers.contains(KeyModifiers::ALT))?;
         t.set("shift", key.modifiers.contains(KeyModifiers::SHIFT))?;
-
-        let f: Function = self.lua.globals().get("__dao_key")?;
-        f.call::<bool>(t)
+        Ok(t)
     }
 
-    /// Offer a mouse event to the plugins. `clicks` is the rapid-click count
-    /// (1 = single, 2 = double, 3 = triple) for button-down events.
-    pub fn dispatch_mouse(&self, m: &MouseEvent, clicks: u8) -> LuaResult<bool> {
+    fn mouse_table(&self, m: &MouseEvent, x: i64, y: i64, clicks: u8) -> LuaResult<Table> {
         let t = self.lua.create_table()?;
         let (kind, button) = mouse_kind_name(m.kind);
         t.set("kind", kind)?;
         if let Some(b) = button {
             t.set("button", b)?;
         }
-        t.set("x", m.column as i64)?;
-        t.set("y", m.row as i64)?;
+        t.set("x", x)?;
+        t.set("y", y)?;
         t.set("clicks", clicks as i64)?;
         t.set("ctrl", m.modifiers.contains(KeyModifiers::CONTROL))?;
         t.set("alt", m.modifiers.contains(KeyModifiers::ALT))?;
         t.set("shift", m.modifiers.contains(KeyModifiers::SHIFT))?;
-
-        let f: Function = self.lua.globals().get("__dao_mouse")?;
-        f.call::<bool>(t)
+        Ok(t)
     }
 }
 
@@ -451,5 +522,133 @@ mod tests {
         assert_eq!(ops[0].text, "1|0|3", "{}", ops[0].text);
         let c = core.borrow();
         assert_eq!(c.folding.custom.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn window_hooks_render_input_and_close() {
+        let (host, core) = host_with(
+            r##"
+            local id
+            return {
+              on_load = function()
+                id = dao.windows.create({
+                  title = "Console", x = 2, y = 1, width = 20, height = 8,
+                  on_render = function(canvas)
+                    canvas:text(0, 0, "window body")
+                    canvas:set_cursor(2, 1)
+                  end,
+                  on_key = function(k)
+                    if k.code == "char" and k.char == "c" then
+                      dao.windows.close(id)
+                      return true
+                    end
+                    if k.code == "char" and k.char == "x" then
+                      dao.status.set("window key", false)
+                      return true
+                    end
+                    return false
+                  end,
+                  on_mouse = function(m)
+                    dao.status.set(m.kind .. ":" .. m.x .. "," .. m.y .. ":" .. m.window, false)
+                    return true
+                  end,
+                  on_close = function() dao.status.set("window closed", false) end,
+                })
+              end,
+            }
+            "##,
+        );
+
+        let id = {
+            let c = core.borrow();
+            assert_eq!(c.window_count(), 1);
+            c.focused_window_id().unwrap()
+        };
+
+        let (ops, cursor) = host.dispatch_window_render(id, 18, 6).unwrap();
+        assert_eq!(ops[0].text, "window body");
+        assert_eq!(cursor, Some((2, 1)));
+
+        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty());
+        assert!(host.dispatch_window_key(id, &x).unwrap());
+        assert_eq!(core.borrow().status.as_ref().unwrap().text, "window key");
+
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty());
+        assert!(!host.dispatch_window_key(id, &y).unwrap());
+
+        let ev = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 9,
+            row: 4,
+            modifiers: KeyModifiers::empty(),
+        };
+        assert!(host.dispatch_window_mouse(id, &ev, 3, 2, 1).unwrap());
+        assert_eq!(
+            core.borrow().status.as_ref().unwrap().text,
+            format!("down:3,2:{id}")
+        );
+
+        let close = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty());
+        assert!(host.dispatch_window_key(id, &close).unwrap());
+        assert_eq!(core.borrow().status.as_ref().unwrap().text, "window closed");
+        assert_eq!(core.borrow().window_count(), 0);
+    }
+
+    #[test]
+    fn plugin_can_manage_window_geometry_and_focus() {
+        let (host, core) = host_with(
+            r##"
+            return {
+              on_render = function(canvas)
+                local a = dao.windows.create({ title = "A", x = 0, y = 0, width = 20, height = 8 })
+                local b = dao.windows.create({ title = "B", border = false })
+                dao.windows.focus(a)
+                dao.windows.set_title(a, "AA")
+                dao.windows.move(a, 5, 2)
+                dao.windows.resize(a, 12, 4)
+                dao.windows.bring_to_front(b)
+                local list = dao.windows.list()
+                canvas:text(0, 0, tostring(dao.windows.count()) .. "|" .. tostring(dao.windows.focused())
+                  .. "|" .. list[1].title .. "|" .. list[2].x .. "|" .. tostring(list[2].focused))
+              end,
+            }
+            "##,
+        );
+        core.borrow_mut().set_geometry(40, 12);
+
+        let (ops, _) = host.dispatch_render(40, 12).unwrap();
+        assert_eq!(ops[0].text, "2|1|AA|0|false", "{}", ops[0].text);
+        let c = core.borrow();
+        let a = c.window(1).unwrap();
+        assert_eq!(a.title, "AA");
+        assert_eq!(
+            (a.rect.x, a.rect.y, a.rect.width, a.rect.height),
+            (5, 2, 12, 4)
+        );
+        assert_eq!(c.focused_window_id(), Some(1));
+    }
+
+    #[test]
+    fn plugin_can_cycle_window_focus() {
+        let (host, _core) = host_with(
+            r##"
+            return {
+              on_render = function(canvas)
+                dao.windows.create({ title = "A" })
+                dao.windows.create({ title = "B" })
+                dao.windows.cycle()
+                local editor = dao.windows.focused()
+                dao.windows.cycle()
+                local first = dao.windows.focused()
+                dao.windows.cycle(true)
+                local back_to_editor = dao.windows.focused()
+                canvas:text(0, 0, tostring(editor) .. "|" .. tostring(first) .. "|" .. tostring(back_to_editor))
+              end,
+            }
+            "##,
+        );
+
+        let (ops, _) = host.dispatch_render(40, 12).unwrap();
+        assert_eq!(ops[0].text, "nil|1|nil", "{}", ops[0].text);
     }
 }

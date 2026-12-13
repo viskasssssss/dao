@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use mlua::{Lua, Result as LuaResult, Table, UserData, UserDataMethods, Value};
+use mlua::{Function, Lua, Result as LuaResult, Table, UserData, UserDataMethods, Value};
 use ratatui::style::Color;
 
 use crate::core::{self, Core};
@@ -322,6 +322,265 @@ pub fn install(lua: &Lua, core: Rc<RefCell<Core>>) -> LuaResult<()> {
         )?;
     }
     dao.set("folding", folding)?;
+
+    // --- dao.windows -----------------------------------------------------
+    let windows = lua.create_table()?;
+    {
+        let c = core.clone();
+        windows.set(
+            "create",
+            lua.create_function(move |lua, opts: Option<Table>| -> LuaResult<i64> {
+                let mut title = "Window".to_string();
+                let mut border = true;
+                let mut x = None;
+                let mut y = None;
+                let mut width = None;
+                let mut height = None;
+                let mut on_render = None;
+                let mut on_key = None;
+                let mut on_mouse = None;
+                let mut on_close = None;
+
+                if let Some(opts) = opts {
+                    if let Value::String(s) = opts.raw_get::<Value>("title")? {
+                        title = s.to_string_lossy();
+                    }
+                    if let Value::Boolean(b) = opts.raw_get::<Value>("border")? {
+                        border = b;
+                    }
+                    let number = |key: &str| -> Option<i64> {
+                        match opts.raw_get::<Value>(key) {
+                            Ok(Value::Integer(n)) => Some(n),
+                            Ok(Value::Number(n)) => Some(n as i64),
+                            _ => None,
+                        }
+                    };
+                    let function = |key: &str| -> Option<Function> {
+                        match opts.raw_get::<Value>(key) {
+                            Ok(Value::Function(f)) => Some(f),
+                            _ => None,
+                        }
+                    };
+                    x = number("x");
+                    y = number("y");
+                    width = number("width");
+                    height = number("height");
+                    on_render = function("on_render");
+                    on_key = function("on_key");
+                    on_mouse = function("on_mouse");
+                    on_close = function("on_close");
+                }
+
+                let rect = match (x, y, width, height) {
+                    (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => {
+                        Some(ratatui::layout::Rect::new(
+                            x.max(0) as u16,
+                            y.max(0) as u16,
+                            w as u16,
+                            h as u16,
+                        ))
+                    }
+                    _ => None,
+                };
+
+                let id = c.borrow_mut().create_window(title, rect, border);
+
+                let handlers = lua.create_table()?;
+                if let Some(f) = on_render {
+                    handlers.set("on_render", f)?;
+                }
+                if let Some(f) = on_key {
+                    handlers.set("on_key", f)?;
+                }
+                if let Some(f) = on_mouse {
+                    handlers.set("on_mouse", f)?;
+                }
+                if let Some(f) = on_close {
+                    handlers.set("on_close", f)?;
+                }
+                let registry: Table = lua.globals().get("__dao_windows")?;
+                registry.set(id as i64, handlers)?;
+                Ok(id as i64)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "close",
+            lua.create_function(move |lua, id: Option<i64>| -> LuaResult<bool> {
+                let target = match id {
+                    Some(id) => Some(id.max(0) as u32),
+                    None => c.borrow().focused_window_id(),
+                };
+                let Some(target) = target else {
+                    return Ok(false);
+                };
+                let close: Function = lua.globals().get("__dao_window_close")?;
+                close.call::<()>(target as i64)?;
+                Ok(c.borrow_mut().close_window(target))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "close_focused",
+            lua.create_function(move |lua, ()| -> LuaResult<bool> {
+                let target = c.borrow().focused_window_id();
+                let Some(target) = target else {
+                    return Ok(false);
+                };
+                let close: Function = lua.globals().get("__dao_window_close")?;
+                close.call::<()>(target as i64)?;
+                Ok(c.borrow_mut().close_window(target))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "focus",
+            lua.create_function(move |_, id: Option<i64>| {
+                let mut core = c.borrow_mut();
+                match id {
+                    Some(id) => {
+                        core.focus_window(id.max(0) as u32);
+                    }
+                    None => core.focus_editor(),
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "focus_editor",
+            lua.create_function(move |_, ()| {
+                c.borrow_mut().focus_editor();
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "list",
+            lua.create_function(move |lua, ()| {
+                let core = c.borrow();
+                let arr = lua.create_table()?;
+                for (i, window) in core.windows().iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("id", window.id as i64)?;
+                    t.set("title", window.title.clone())?;
+                    t.set("x", window.rect.x as i64)?;
+                    t.set("y", window.rect.y as i64)?;
+                    t.set("width", window.rect.width as i64)?;
+                    t.set("height", window.rect.height as i64)?;
+                    t.set("border", window.border)?;
+                    t.set("focused", core.focused_window_id() == Some(window.id))?;
+                    arr.set(i + 1, t)?;
+                }
+                Ok(arr)
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "focused",
+            lua.create_function(move |_, ()| {
+                Ok(c.borrow().focused_window_id().map(|id| id as i64))
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "count",
+            lua.create_function(move |_, ()| Ok(c.borrow().window_count() as i64))?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "cycle",
+            lua.create_function(move |_, backwards: Option<bool>| {
+                c.borrow_mut().cycle_windows(backwards.unwrap_or(false));
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "set_title",
+            lua.create_function(move |_, (id, title): (i64, String)| {
+                c.borrow_mut().set_window_title(id.max(0) as u32, title);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "set_rect",
+            lua.create_function(move |_, (id, x, y, w, h): (i64, i64, i64, i64, i64)| {
+                c.borrow_mut().set_window_rect(
+                    id.max(0) as u32,
+                    ratatui::layout::Rect::new(
+                        x.max(0) as u16,
+                        y.max(0) as u16,
+                        w.max(1) as u16,
+                        h.max(1) as u16,
+                    ),
+                );
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "move",
+            lua.create_function(move |_, (id, x, y): (i64, i64, i64)| {
+                c.borrow_mut().move_window(id.max(0) as u32, x, y);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "resize",
+            lua.create_function(move |_, (id, w, h): (i64, i64, i64)| {
+                c.borrow_mut().resize_window(id.max(0) as u32, w, h);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "bring_to_front",
+            lua.create_function(move |_, id: i64| {
+                c.borrow_mut().bring_to_front(id.max(0) as u32);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let c = core.clone();
+        windows.set(
+            "screen",
+            lua.create_function(move |_, ()| {
+                let core = c.borrow();
+                Ok((core.width as i64, core.text_height() as i64))
+            })?,
+        )?;
+    }
+    dao.set("windows", windows)?;
 
     // --- dao.view --------------------------------------------------------
     let view = lua.create_table()?;

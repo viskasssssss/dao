@@ -176,6 +176,17 @@ Multi-cursor uses `dao.cursors.list()/count()/add()/clear()/select_next()`, and
 folding uses `dao.folding.*` (`toggle`, `set_ranges`, `visible_rows`, …).
 Mouse events carry a `clicks` field (1/2/3) for double/triple click.
 
+Plugins can create their own windows with
+`dao.windows.create{ title, x, y, width, height, border, on_render, on_key,
+on_mouse, on_close }`. The core owns the border, title, focus and z-order; the
+plugin draws inside the content canvas passed to `on_render`. Manage windows
+with `dao.windows.list()/count()/focused()`, `focus()`, `focus_editor()`,
+`cycle()`, `bring_to_front()`, `set_title()`, `set_rect()`, `move()`,
+`resize()`, and `close()`. A focused window gets keys before the editor.
+Mouse coordinates in a window callback are content-relative, with `screen_x` /
+`screen_y` for the absolute cell; clicking outside a window returns focus to
+the editor. `dao.windows.screen()` returns the available text-area size.
+
 ```lua
 local M = {}
 
@@ -199,10 +210,12 @@ src/
   search.rs     find & replace state and matching
   folding.rs    optional indentation folding + plugin-provided ranges
   clipboard.rs  system clipboard with in-process fallback
-  app.rs        event loop; plugins → prompt → default editing
+  app.rs        event loop; prompts → focused window → core shortcuts → plugins
   script/       DScript: lexer, parser, interpreter
   plugin/       Luau VM, dispatch, `dao` API
-  ui.rs         replays plugin draw ops, then the status line / prompt
+  render.rs     shared draw ops produced by plugins
+  ui.rs         replays plugin draw ops and windows, then the status line / prompt
+  windows.rs    plugin-managed windows: geometry, focus, z-order
   plugins/      built-in editor plugin (code rendering + mouse)
 ```
 

@@ -41,7 +41,9 @@ cargo build --release
 | `src/app.rs` | Event loop and input routing |
 | `src/script/` | DScript lexer, parser, and interpreter |
 | `src/plugin/` | Luau VM, dispatch, and the `dao` API |
-| `src/ui.rs` | Draws plugin output plus the status line / prompt |
+| `src/render.rs` | Shared draw operations produced by plugins |
+| `src/ui.rs` | Draws plugin output and windows plus the status line / prompt |
+| `src/windows.rs` | Plugin-managed window geometry, focus, and z-order |
 | `src/plugins/` | Built-in Luau plugins (code rendering) |
 | `examples/` | Example plugins and a sample `~/.daorc` |
 
@@ -66,6 +68,8 @@ See `examples/plugins/hello.luau` for a complete example. Plugins can:
 - undo/redo with `dao.history.*`
 - search and replace with `dao.search.*`
 - manage cursors with `dao.cursors.*`
+- create and manage windows with `dao.windows.*` (geometry, focus, z-order,
+  `on_render`/`on_key`/`on_mouse`/`on_close` callbacks)
 - provide fold ranges with `dao.folding.set_ranges(...)` (e.g. brace- or LSP-based)
 - run DScript with `dao.ds.run(source)` and inspect the returned error
 

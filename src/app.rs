@@ -14,7 +14,7 @@ use ratatui::Terminal;
 
 use crate::core::{Core, Prompt, Status};
 use crate::plugin::Host;
-use crate::render::Op;
+use crate::render::{Op, WindowFrame};
 use crate::search::SearchMode;
 use crate::ui;
 
@@ -27,6 +27,10 @@ pub struct App {
     ops: Vec<Op>,
     /// Cursor position requested by plugins for the current frame.
     cursor: Option<(u16, u16)>,
+    /// Draw output for each plugin window in the current frame.
+    window_frames: Vec<WindowFrame>,
+    /// Window that is receiving a drag/up sequence started inside its content.
+    mouse_capture: Option<u32>,
     /// Last left click: (time, column, row, count) for double/triple click.
     last_click: Option<(Instant, u16, u16, u8)>,
 }
@@ -38,6 +42,8 @@ impl App {
             host,
             ops: Vec::new(),
             cursor: None,
+            window_frames: Vec::new(),
+            mouse_capture: None,
             last_click: None,
         }
     }
@@ -64,15 +70,20 @@ impl App {
                 }
             }
 
+            // Plugin windows render after the background plugins so they sit on
+            // top, in bottom-to-top z-order.
+            self.window_frames = self.render_windows();
+
             // Draw. The status line is core-owned and always drawn last so it
             // stays on top of whatever plugins produced.
             {
                 let core = self.core.clone();
                 let ops = &self.ops;
                 let cursor = self.cursor;
+                let window_frames = &self.window_frames;
                 terminal.draw(|frame| {
                     let c = core.borrow();
-                    ui::draw(frame, &c, ops, cursor);
+                    ui::draw(frame, &c, ops, cursor, window_frames);
                 })?;
             }
 
@@ -84,6 +95,32 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Run every window's `on_render` hook and collect their draw output.
+    fn render_windows(&self) -> Vec<WindowFrame> {
+        let windows: Vec<(u32, u16, u16)> = {
+            let core = self.core.borrow();
+            core.windows()
+                .iter()
+                .map(|window| {
+                    let content = core.content_rect(window);
+                    (window.id, content.width, content.height)
+                })
+                .collect()
+        };
+
+        let mut frames = Vec::new();
+        for (id, width, height) in windows {
+            if width == 0 || height == 0 {
+                continue;
+            }
+            match self.host.dispatch_window_render(id, width, height) {
+                Ok((ops, cursor)) => frames.push(WindowFrame { id, ops, cursor }),
+                Err(e) => log_error(&format!("window {id} render"), &e),
+            }
+        }
+        frames
     }
 
     /// Handle one terminal event. Returns `false` when the app should exit.
@@ -131,6 +168,26 @@ impl App {
             return;
         }
 
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let is_quit = ctrl && matches!(key.code, KeyCode::Char('q'));
+
+        // Any key other than the quit sequence disarms a pending quit.
+        if !is_quit {
+            self.core.borrow_mut().quit_armed = false;
+        }
+
+        // A focused plugin window gets the first chance at every key. Global
+        // shortcuts still apply when the window declines it.
+        let focused = self.core.borrow().focused_window_id();
+        if let Some(id) = focused {
+            match self.host.dispatch_window_key(id, &key) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => log_error(&format!("window {id} key"), &e),
+            }
+        }
+
         // Esc collapses extra cursors back to the primary one.
         if matches!(key.code, KeyCode::Esc) && self.core.borrow().cursor_count() > 1 {
             let mut core = self.core.borrow_mut();
@@ -162,15 +219,6 @@ impl App {
                 }
                 _ => {}
             }
-        }
-
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let is_quit = ctrl && matches!(key.code, KeyCode::Char('q'));
-
-        // Any key other than the quit sequence disarms a pending quit.
-        if !is_quit {
-            self.core.borrow_mut().quit_armed = false;
         }
 
         // Commands the core always owns.
@@ -463,6 +511,65 @@ impl App {
             0
         };
 
+        let is_down = matches!(m.kind, MouseEventKind::Down(_));
+        let is_drag = matches!(m.kind, MouseEventKind::Drag(_));
+        let is_up = matches!(m.kind, MouseEventKind::Up(_));
+
+        // Drag/up events stay captured by the window where the press began,
+        // even if the pointer moves outside it.
+        let pointer_window = self.core.borrow().window_at(m.column, m.row);
+        let target = if is_drag || is_up {
+            self.mouse_capture.or(pointer_window)
+        } else {
+            pointer_window
+        };
+
+        if let Some(id) = target {
+            if is_down {
+                self.core.borrow_mut().focus_window(id);
+            }
+
+            let content = {
+                let core = self.core.borrow();
+                core.window(id).map(|window| core.content_rect(window))
+            };
+
+            if let Some(content) = content {
+                let inside_content = m.column >= content.x
+                    && m.column < content.x + content.width
+                    && m.row >= content.y
+                    && m.row < content.y + content.height;
+                let captured = self.mouse_capture == Some(id);
+
+                if inside_content || captured {
+                    if is_down && inside_content {
+                        self.mouse_capture = Some(id);
+                    }
+                    let x = m.column as i64 - content.x as i64;
+                    let y = m.row as i64 - content.y as i64;
+                    if let Err(e) = self.host.dispatch_window_mouse(id, &m, x, y, clicks) {
+                        log_error(&format!("window {id} mouse"), &e);
+                    }
+                    if is_up || self.core.borrow().window(id).is_none() {
+                        self.mouse_capture = None;
+                    }
+                }
+            } else {
+                self.mouse_capture = None;
+            }
+
+            // The window layer owns every mouse event over a window or one of
+            // its borders, even when the plugin declines it: the editor
+            // underneath must not receive clicks through a popup.
+            return;
+        }
+
+        // Clicking outside all windows returns focus to the editor.
+        if is_down {
+            self.mouse_capture = None;
+            self.core.borrow_mut().focus_editor();
+        }
+
         let handled = match self.host.dispatch_mouse(&m, clicks) {
             Ok(h) => h,
             Err(e) => {
@@ -520,5 +627,109 @@ fn log_error(context: &str, err: &dyn std::fmt::Display) {
         .open(path)
     {
         let _ = writeln!(f, "[{context}] {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::Buffer;
+
+    fn app_with(source: &str) -> App {
+        let mut buffer = Buffer::empty();
+        buffer.insert_str("base");
+        let core = Rc::new(RefCell::new(Core::new(buffer)));
+        core.borrow_mut().set_geometry(80, 24);
+        let host = Host::new(core.clone()).unwrap();
+        host.load_plugin("test.luau", source).unwrap();
+        App::new(core, host)
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    #[test]
+    fn focused_window_receives_keys_before_editor() {
+        let mut app = app_with(
+            r#"
+            return {
+              on_load = function()
+                dao.windows.create({
+                  title = "W", x = 2, y = 2, width = 20, height = 8,
+                  on_key = function(k)
+                    if k.code == "char" and k.char == "x" then
+                      dao.status.set("window key", false)
+                      return true
+                    end
+                    return false
+                  end,
+                })
+              end,
+            }
+            "#,
+        );
+
+        assert!(app.core.borrow().focused_window_id().is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()));
+        assert_eq!(
+            app.core.borrow().status.as_ref().unwrap().text,
+            "window key"
+        );
+        assert_eq!(app.core.borrow().buffer.line(0), "base");
+
+        // Unconsumed keys fall through to normal editor handling.
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()));
+        assert_eq!(app.core.borrow().buffer.line(0), "ybase");
+    }
+
+    #[test]
+    fn mouse_targets_windows_and_keeps_drag_capture() {
+        let mut app = app_with(
+            r#"
+            return {
+              on_load = function()
+                dao.windows.create({
+                  title = "W", x = 5, y = 2, width = 20, height = 8,
+                  on_mouse = function(m)
+                    dao.status.set(m.kind .. ":" .. m.x .. "," .. m.y .. ":" .. m.window, false)
+                    return true
+                  end,
+                })
+              end,
+            }
+            "#,
+        );
+        let id = app.core.borrow().focused_window_id().unwrap();
+
+        // Content rect is (6, 3), so screen (7, 4) is content-relative (1, 1).
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 7, 4));
+        assert_eq!(
+            app.core.borrow().status.as_ref().unwrap().text,
+            format!("down:1,1:{id}")
+        );
+
+        // Drags stay captured even after leaving the window.
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 30, 20));
+        assert_eq!(
+            app.core.borrow().status.as_ref().unwrap().text,
+            format!("drag:24,17:{id}")
+        );
+        assert_eq!(app.core.borrow().focused_window_id(), Some(id));
+
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 30, 20));
+        assert_eq!(
+            app.core.borrow().status.as_ref().unwrap().text,
+            format!("up:24,17:{id}")
+        );
+
+        // Clicking outside focuses the editor again.
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 20));
+        assert_eq!(app.core.borrow().focused_window_id(), None);
     }
 }

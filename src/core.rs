@@ -13,6 +13,7 @@ use crate::clipboard::Clipboard;
 use crate::folding::Folding;
 use crate::history::{EditKind, History};
 use crate::search::SearchState;
+use crate::windows::WindowManager;
 
 /// A transient status-line message (e.g. save results, quit confirmation).
 pub struct Status {
@@ -140,6 +141,8 @@ pub struct Core {
     pub search: SearchState,
     /// Code folding state.
     pub folding: Folding,
+    /// Plugin-managed windows.
+    pub windows: WindowManager,
     /// Whether the user has already confirmed quitting with unsaved changes.
     pub quit_armed: bool,
     /// Whether the user asked to quit.
@@ -171,10 +174,11 @@ impl Core {
             history: History::new(saved_lines),
             search: SearchState::default(),
             folding: Folding::new(),
+            windows: WindowManager::new(),
             quit_armed: false,
             should_quit: false,
-            width: 0,
-            height: 0,
+            width: 80,
+            height: 24,
         }
     }
 
@@ -207,6 +211,7 @@ impl Core {
     pub fn set_geometry(&mut self, width: u16, height: u16) {
         self.width = width;
         self.height = height;
+        self.clamp_windows();
     }
 
     /// Rows available for text (everything above the status line).

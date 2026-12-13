@@ -7,11 +7,11 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::core::{Core, Prompt};
-use crate::render::Op;
+use crate::render::{Op, WindowFrame};
 use crate::search::{SearchField, SearchMode, SearchState};
 
 const STATUS_BG: Color = Color::Rgb(30, 32, 40);
@@ -20,8 +20,15 @@ const GUTTER_FG: Color = Color::Rgb(90, 95, 110);
 const ACCENT: Color = Color::Rgb(120, 180, 255);
 const DIRTY_FG: Color = Color::Rgb(240, 190, 90);
 
-/// Draw a frame: plugin ops first, then the status line, then the cursor.
-pub fn draw(frame: &mut Frame, core: &Core, ops: &[Op], cursor: Option<(u16, u16)>) {
+/// Draw a frame: plugin ops first, then plugin windows, then the status line
+/// and cursor.
+pub fn draw(
+    frame: &mut Frame,
+    core: &Core,
+    ops: &[Op],
+    cursor: Option<(u16, u16)>,
+    windows: &[WindowFrame],
+) {
     let area = frame.area();
     if area.height == 0 || area.width == 0 {
         return;
@@ -35,11 +42,33 @@ pub fn draw(frame: &mut Frame, core: &Core, ops: &[Op], cursor: Option<(u16, u16
         }
     }
 
+    // Plugin windows sit above background plugin output, in z-order.
+    draw_windows(frame, core, windows);
+
     let status_area = Rect {
         x: area.x,
         y: area.y + area.height.saturating_sub(1),
         width: area.width,
         height: 1,
+    };
+
+    // A focused window owns the terminal cursor. With no focused window the
+    // background plugin cursor is used.
+    let effective_cursor = if let Some(window) = core.focused_window() {
+        let content = core.content_rect(window);
+        windows
+            .iter()
+            .find(|frame| frame.id == window.id)
+            .and_then(|frame| {
+                let (x, y) = frame.cursor?;
+                if x < content.width && y < content.height {
+                    Some((content.x + x, content.y + y))
+                } else {
+                    None
+                }
+            })
+    } else {
+        cursor
     };
 
     // The command prompt overlays the status line when open.
@@ -49,10 +78,57 @@ pub fn draw(frame: &mut Frame, core: &Core, ops: &[Op], cursor: Option<(u16, u16
         draw_search(frame, &core.search, status_area);
     } else {
         draw_status(frame, core, status_area);
-        if let Some((x, y)) = cursor {
+        if let Some((x, y)) = effective_cursor {
             if x < area.width && y < area.height {
                 frame.set_cursor_position((x, y));
             }
+        }
+    }
+}
+
+/// Draw each window's cleared background, plugin content, border, and title.
+fn draw_windows(frame: &mut Frame, core: &Core, windows: &[WindowFrame]) {
+    for window in core.windows() {
+        if window.rect.width == 0 || window.rect.height == 0 {
+            continue;
+        }
+
+        frame.render_widget(Clear, window.rect);
+
+        let content = core.content_rect(window);
+        if content.width > 0 && content.height > 0 {
+            if let Some(frame_data) = windows.iter().find(|frame| frame.id == window.id) {
+                let buf = frame.buffer_mut();
+                for op in &frame_data.ops {
+                    if op.x >= content.width || op.y >= content.height {
+                        continue;
+                    }
+                    // Clip at the content edge so a long run cannot spill over
+                    // the border into another window.
+                    buf.set_stringn(
+                        content.x + op.x,
+                        content.y + op.y,
+                        &op.text,
+                        (content.width - op.x) as usize,
+                        op.style.to_style(),
+                    );
+                }
+            }
+        }
+
+        if window.border {
+            let focused = core.focused_window_id() == Some(window.id);
+            let style = if focused {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(GUTTER_FG)
+            };
+            let title = Line::from(Span::styled(format!(" {} ", window.title), style));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(style)
+                .title(title);
+            frame.render_widget(block, window.rect);
         }
     }
 }
@@ -246,4 +322,90 @@ fn truncate_to(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::Buffer;
+    use crate::render::StyleSpec;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn core_with_window() -> Core {
+        let mut core = Core::new(Buffer::empty());
+        core.set_geometry(40, 10);
+        core.create_window("Test".to_string(), Some(Rect::new(5, 2, 20, 5)), true);
+        core
+    }
+
+    #[test]
+    fn draws_window_content_border_and_cursor() {
+        let core = core_with_window();
+        let id = core.focused_window_id().unwrap();
+        let content = core.content_rect(core.window(id).unwrap());
+        let frames = vec![WindowFrame {
+            id,
+            ops: vec![Op {
+                x: 0,
+                y: 0,
+                text: "hello".to_string(),
+                style: StyleSpec::default(),
+            }],
+            cursor: Some((1, 1)),
+        }];
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &core, &[], None, &frames))
+            .unwrap();
+
+        let cursor = terminal.get_cursor_position().unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.cell((content.x, content.y)).unwrap().symbol(), "h");
+        assert_eq!(
+            buffer.cell((content.x + 4, content.y)).unwrap().symbol(),
+            "o"
+        );
+        assert_eq!(
+            cursor,
+            ratatui::layout::Position::new(content.x + 1, content.y + 1)
+        );
+
+        let top_border: String = (5..25)
+            .map(|x| buffer.cell((x, 2)).unwrap().symbol())
+            .collect();
+        assert!(top_border.contains(" Test "), "{top_border}");
+    }
+
+    #[test]
+    fn clips_window_content_to_its_content_area() {
+        let core = core_with_window();
+        let id = core.focused_window_id().unwrap();
+        let content = core.content_rect(core.window(id).unwrap());
+        let frames = vec![WindowFrame {
+            id,
+            ops: vec![Op {
+                x: 0,
+                y: 0,
+                text: "012345678901234567890123".to_string(),
+                style: StyleSpec::default(),
+            }],
+            cursor: None,
+        }];
+        let background = vec![Op {
+            x: 30,
+            y: 3,
+            text: "B".to_string(),
+            style: StyleSpec::default(),
+        }];
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &core, &background, None, &frames))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.cell((30, content.y)).unwrap().symbol(), "B");
+    }
 }

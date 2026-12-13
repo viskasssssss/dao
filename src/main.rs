@@ -13,6 +13,7 @@ mod render;
 mod script;
 mod search;
 mod ui;
+mod windows;
 
 use std::cell::RefCell;
 use std::io;

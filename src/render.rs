@@ -46,3 +46,12 @@ pub struct Op {
     pub text: String,
     pub style: StyleSpec,
 }
+
+/// Draw output for one plugin window for the current frame. Ops and cursor
+/// coordinates are relative to the window's content area.
+#[derive(Clone, Debug)]
+pub struct WindowFrame {
+    pub id: u32,
+    pub ops: Vec<Op>,
+    pub cursor: Option<(u16, u16)>,
+}

@@ -120,8 +120,21 @@ impl<'a> Parser<'a> {
             })
         } else {
             let mut args = Vec::new();
-            while matches!(self.kind(), Tok::Word(_) | Tok::Str(_) | Tok::Var(_)) {
-                args.push(self.expr()?);
+            loop {
+                if matches!(self.kind(), Tok::Word(_) | Tok::Str(_) | Tok::Var(_)) {
+                    args.push(self.expr()?);
+                } else if args.is_empty() && matches!(self.kind(), Tok::Plus | Tok::Eq) {
+                    // Leading `+`/`=` are literal arguments (e.g. `wincmd =`).
+                    let literal = if matches!(self.kind(), Tok::Plus) {
+                        "+"
+                    } else {
+                        "="
+                    };
+                    args.push(Expr::Lit(literal.to_string()));
+                    self.advance();
+                } else {
+                    break;
+                }
             }
             self.expect_end(line)?;
             Ok(Stmt::Command { name, args, line })

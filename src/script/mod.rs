@@ -27,7 +27,7 @@ mod parser;
 
 use std::fmt;
 
-pub use interp::expand_path;
+pub use interp::{expand_path, COMMANDS};
 
 use crate::core::Core;
 
@@ -310,6 +310,11 @@ mod tests {
         assert_eq!(core.focused_window_id(), None);
         run_ok("wincmd k", &mut core);
         assert_ne!(core.focused_window_id(), None);
+        run_ok("wincmd +", &mut core);
+        run_ok("wincmd -", &mut core);
+        run_ok("wincmd <", &mut core);
+        run_ok("wincmd >", &mut core);
+        run_ok("wincmd =", &mut core);
     }
 
     #[test]
@@ -408,6 +413,8 @@ mod tests {
         assert!(!core.option_bool("auto_close", true));
         run_ok("set auto_indent off", &mut core);
         assert!(!core.option_bool("auto_indent", true));
+        run_ok("set list on", &mut core);
+        assert!(core.option_bool("list", false));
 
         let err = run("set auto_close maybe", &mut core).unwrap_err();
         assert!(err.message.contains("auto_close"), "{err}");

@@ -1,7 +1,7 @@
 # Example Dao startup script (~/.daorc).
 # Copy this to ~/.daorc and edit to taste.
 
-# Use two spaces when pressing Tab.
+# Display tabs every two columns (Tab still inserts a real tab).
 set tab_width 2
 
 # Variables are available later in the command prompt (Ctrl+P / Alt+X).

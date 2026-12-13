@@ -240,7 +240,9 @@ fn print_usage() {
          Usage: dao [FILE...]\n\n\
          Keys:\n  \
          Arrows / Home / End / PgUp / PgDn   Move the cursor\n  \
+         Ctrl+Left / Ctrl+Right               Word boundary / matching bracket\n  \
          Enter                                New line\n  \
+         Tab                                  Insert a tab\n  \
          Backspace / Delete                   Delete text\n  \
          Ctrl+Z / Ctrl+Y                      Undo / redo\n  \
          Ctrl+D                               Select next occurrence / add cursor\n  \
@@ -257,6 +259,9 @@ fn print_usage() {
          Ctrl+W w                             Next split\n  \
          Ctrl+W c                             Close focused split\n  \
          Ctrl+W o                             Close other splits\n  \
+         Ctrl+W +/-                           Resize split height\n  \
+         Ctrl+W </>                           Resize split width\n  \
+         Ctrl+W =                             Equalize splits\n  \
          Ctrl+Tab / Ctrl+Shift+Tab            Next / previous split\n  \
          Ctrl+Q                               Quit\n  \
          Esc                                  Collapse extra cursors\n\n\
@@ -273,9 +278,10 @@ fn print_usage() {
          Scroll wheel                         Scroll the view\n\n\
          DScript:\n  \
          ~/.daorc runs automatically at startup; plugins can call dao.ds.run()\n  \
+         prompt: Up/Down history, Tab completes commands and paths\n  \
          open/split FILE and vsplit FILE open tiled windows; wincmd h/j/k/l\n  \
          auto_indent and auto_close are on by default:\n  \
-         set auto_indent off    set auto_close off\n  \
+         set auto_indent off    set auto_close off    set list on\n  \
          folding is off by default; enable indentation folding with:\n  \
          set folding on\n\n\
          Plugins:\n  \

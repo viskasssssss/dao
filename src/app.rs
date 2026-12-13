@@ -20,6 +20,14 @@ use crate::search::SearchMode;
 use crate::ui;
 use crate::windows::{SplitDirection, WindowDirection};
 
+/// Mouse drag state for resizing a vertical split boundary.
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    left: Option<u32>,
+    right: Option<u32>,
+    last_col: u16,
+}
+
 /// Top-level editor state. The document lives in [`Core`], which is shared with
 /// the Luau API; the host owns the plugin VM.
 pub struct App {
@@ -35,6 +43,8 @@ pub struct App {
     mouse_capture: Option<Option<u32>>,
     /// Waiting for the key after Ctrl+W.
     window_prefix: bool,
+    /// Active vertical-separator resize drag.
+    resize: Option<ResizeDrag>,
     /// Last left click: (time, column, row, count) for double/triple click.
     last_click: Option<(Instant, u16, u16, u8)>,
 }
@@ -49,6 +59,7 @@ impl App {
             window_frames: Vec::new(),
             mouse_capture: None,
             window_prefix: false,
+            resize: None,
             last_click: None,
         };
         app.attach_pending_editor_windows();
@@ -502,7 +513,33 @@ impl App {
             }
             KeyCode::Char('c') => self.close_focused_window(false),
             KeyCode::Char('o') => self.only_focused_window(),
+            KeyCode::Char('+') => {
+                self.core
+                    .borrow_mut()
+                    .resize_focused(SplitDirection::Horizontal, 1);
+                self.core.borrow_mut().sync_to_focus();
+            }
+            KeyCode::Char('-') => {
+                self.core
+                    .borrow_mut()
+                    .resize_focused(SplitDirection::Horizontal, -1);
+                self.core.borrow_mut().sync_to_focus();
+            }
+            KeyCode::Char('>') => {
+                self.core
+                    .borrow_mut()
+                    .resize_focused(SplitDirection::Vertical, 1);
+                self.core.borrow_mut().sync_to_focus();
+            }
+            KeyCode::Char('<') => {
+                self.core
+                    .borrow_mut()
+                    .resize_focused(SplitDirection::Vertical, -1);
+                self.core.borrow_mut().sync_to_focus();
+            }
             KeyCode::Char('=') => {
+                self.core.borrow_mut().equalize_windows();
+                self.core.borrow_mut().sync_to_focus();
                 self.core.borrow_mut().status = Some(Status {
                     text: "Windows are equal".to_string(),
                     is_error: false,
@@ -562,6 +599,9 @@ impl App {
                 self.core.borrow_mut().prompt = None;
             }
             KeyCode::Enter => self.run_prompt(),
+            KeyCode::Tab => self.prompt_complete(),
+            KeyCode::Up => self.prompt_history(-1),
+            KeyCode::Down => self.prompt_history(1),
             KeyCode::Char('c') if ctrl => {
                 self.core.borrow_mut().prompt = None;
             }
@@ -610,6 +650,92 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Browse previously executed prompt commands. `delta` is -1 for older
+    /// entries and 1 for newer entries.
+    fn prompt_history(&mut self, delta: i32) {
+        let mut core = self.core.borrow_mut();
+        let history = core.prompt_history.clone();
+        let Some(prompt) = core.prompt.as_mut() else {
+            return;
+        };
+        if history.is_empty() {
+            return;
+        }
+
+        let next = match (prompt.history_index, delta) {
+            (None, -1) => Some(history.len() - 1),
+            (None, _) => None,
+            (Some(0), -1) => Some(0),
+            (Some(index), -1) => Some(index - 1),
+            (Some(index), 1) if index + 1 < history.len() => Some(index + 1),
+            (Some(_), 1) => None,
+            (Some(index), _) => Some(index),
+        };
+
+        match next {
+            Some(index) => {
+                if prompt.history_index.is_none() {
+                    prompt.history_stash = Some(prompt.input.clone());
+                }
+                prompt.input = history[index].clone();
+                prompt.cursor = prompt.input.chars().count();
+                prompt.history_index = Some(index);
+            }
+            None => {
+                prompt.input = prompt.history_stash.take().unwrap_or_default();
+                prompt.cursor = prompt.input.chars().count();
+                prompt.history_index = None;
+            }
+        }
+        prompt.error = None;
+    }
+
+    /// Tab completion for command names and file paths in the prompt.
+    fn prompt_complete(&mut self) {
+        let (input, cursor) = {
+            let core = self.core.borrow();
+            let Some(prompt) = &core.prompt else {
+                return;
+            };
+            (prompt.input.clone(), prompt.cursor)
+        };
+
+        let chars: Vec<char> = input.chars().collect();
+        let (start, end) = token_bounds(&chars, cursor);
+        let token: String = chars[start..end].iter().collect();
+        let candidates = if start == 0 {
+            command_candidates(&token)
+        } else {
+            path_candidates(&token)
+        };
+        if candidates.is_empty() {
+            return;
+        }
+
+        let next = candidates
+            .iter()
+            .position(|candidate| candidate == &token)
+            .map(|index| (index + 1) % candidates.len())
+            .unwrap_or(0);
+        let mut replacement = candidates[next].clone();
+        if start == 0 && candidates.len() == 1 {
+            replacement.push(' ');
+        }
+
+        let mut new_input: String = chars[..start].iter().collect();
+        new_input.push_str(&replacement);
+        new_input.extend(chars[end..].iter());
+        let new_cursor = start + replacement.chars().count();
+
+        let mut core = self.core.borrow_mut();
+        if let Some(prompt) = core.prompt.as_mut() {
+            prompt.input = new_input;
+            prompt.cursor = new_cursor;
+            prompt.error = None;
+            prompt.stop_history();
         }
     }
 
@@ -685,6 +811,13 @@ impl App {
             return; // closing an empty prompt is fine
         }
 
+        {
+            let mut core = self.core.borrow_mut();
+            if core.prompt_history.last().map(String::as_str) != Some(source.as_str()) {
+                core.prompt_history.push(source.clone());
+            }
+        }
+
         let result = {
             let mut core = self.core.borrow_mut();
             crate::script::run(&source, &mut core)
@@ -695,12 +828,11 @@ impl App {
         if let Err(e) = result {
             // Keep the prompt open so the user can fix the command.
             let mut core = self.core.borrow_mut();
-            let cursor = source.chars().count();
-            core.prompt = Some(Prompt {
-                input: source,
-                cursor,
-                error: Some(e.to_string()),
-            });
+            let mut prompt = Prompt::new();
+            prompt.input = source;
+            prompt.cursor = prompt.input.chars().count();
+            prompt.error = Some(e.to_string());
+            core.prompt = Some(prompt);
         }
     }
 
@@ -720,6 +852,43 @@ impl App {
         let is_down = matches!(m.kind, MouseEventKind::Down(_));
         let is_drag = matches!(m.kind, MouseEventKind::Drag(_));
         let is_up = matches!(m.kind, MouseEventKind::Up(_));
+
+        // Dragging a vertical separator resizes the two panes it separates.
+        if is_down && self.vertical_separator_at(m.column, m.row) {
+            let left = self
+                .core
+                .borrow()
+                .window_at(m.column.saturating_sub(1), m.row);
+            let right = self
+                .core
+                .borrow()
+                .window_at(m.column.saturating_add(1), m.row);
+            if let (Some(left), Some(right)) = (left, right) {
+                self.resize = Some(ResizeDrag {
+                    left,
+                    right,
+                    last_col: m.column,
+                });
+                return;
+            }
+        }
+        if is_drag {
+            if let Some(resize) = self.resize {
+                let delta = m.column as i32 - resize.last_col as i32;
+                if delta != 0 {
+                    self.core
+                        .borrow_mut()
+                        .resize_between(resize.left, resize.right, delta);
+                    if let Some(resize) = self.resize.as_mut() {
+                        resize.last_col = m.column;
+                    }
+                }
+                return;
+            }
+        }
+        if is_up && self.resize.take().is_some() {
+            return;
+        }
 
         // Drag/up events stay captured by the pane where the press began.
         let pointer_pane = self.core.borrow().window_at(m.column, m.row);
@@ -785,6 +954,21 @@ impl App {
         self.core.borrow_mut().ensure_cursor_visible();
     }
 
+    /// Whether `(x, y)` is on a vertical split separator.
+    fn vertical_separator_at(&self, x: u16, y: u16) -> bool {
+        self.core
+            .borrow()
+            .panes()
+            .separators
+            .iter()
+            .any(|separator| {
+                x >= separator.x
+                    && x < separator.x.saturating_add(separator.width)
+                    && y >= separator.y
+                    && y < separator.y.saturating_add(separator.height)
+            })
+    }
+
     /// Track consecutive left clicks at (roughly) the same cell.
     fn register_click(&mut self, column: u16, row: u16) -> u8 {
         let now = Instant::now();
@@ -801,6 +985,59 @@ impl App {
         self.last_click = Some((now, column, row, count));
         count
     }
+}
+
+/// Character range of the whitespace-delimited token containing `cursor`.
+fn token_bounds(chars: &[char], cursor: usize) -> (usize, usize) {
+    let cursor = cursor.min(chars.len());
+    let mut start = cursor;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    let mut end = cursor;
+    while end < chars.len() && !chars[end].is_whitespace() {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn command_candidates(token: &str) -> Vec<String> {
+    crate::script::COMMANDS
+        .iter()
+        .filter(|command| command.starts_with(token))
+        .map(|command| command.to_string())
+        .collect()
+}
+
+fn path_candidates(token: &str) -> Vec<String> {
+    let (dir_token, prefix) = match token.rfind('/') {
+        Some(index) => (&token[..=index], &token[index + 1..]),
+        None => ("", token),
+    };
+    let read_dir = if dir_token.is_empty() {
+        ".".to_string()
+    } else {
+        crate::script::expand_path(dir_token)
+    };
+    let Ok(entries) = std::fs::read_dir(&read_dir) else {
+        return Vec::new();
+    };
+
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let mut candidate = String::from(dir_token);
+        candidate.push_str(&name);
+        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            candidate.push('/');
+        }
+        candidates.push(candidate);
+    }
+    candidates.sort();
+    candidates
 }
 
 /// Ctrl+P or Alt+X opens the DScript command prompt.
@@ -953,6 +1190,47 @@ mod tests {
             root.y + 1,
         ));
         assert_eq!(app.core.borrow().focused_window_id(), None);
+    }
+
+    #[test]
+    fn prompt_completes_commands_and_browses_history() {
+        let mut app = app_with("return {}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        for c in "ec".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(app.core.borrow().prompt.as_ref().unwrap().input, "echo ");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for c in "echo one".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!(app.core.borrow().status.as_ref().unwrap().text, "one");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        assert_eq!(app.core.borrow().prompt.as_ref().unwrap().input, "echo one");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        assert_eq!(app.core.borrow().prompt.as_ref().unwrap().input, "");
+    }
+
+    #[test]
+    fn prompt_completes_file_paths() {
+        let dir = std::env::temp_dir().join("dao-app-complete");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "hi\n").unwrap();
+
+        let mut app = app_with("return {}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        let prefix = format!("open {}/he", dir.display());
+        for c in prefix.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        let input = app.core.borrow().prompt.as_ref().unwrap().input.clone();
+        assert!(input.ends_with("hello.txt"), "{input}");
     }
 
     #[test]

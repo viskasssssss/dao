@@ -691,4 +691,58 @@ mod tests {
         );
         assert!(cursor.is_some());
     }
+
+    #[test]
+    fn builtin_editor_expands_tabs_to_tab_stops() {
+        let (host, core) = host_with("return {}");
+        host.load_plugin(
+            "builtin/editor.luau",
+            include_str!("../plugins/editor.luau"),
+        )
+        .unwrap();
+
+        let mut buffer = Buffer::empty();
+        buffer.insert_str("a\tb");
+        let (id, width, height) = {
+            let mut core = core.borrow_mut();
+            let id = core.open_editor_window(buffer, SplitDirection::Horizontal, true);
+            core.switch_document(Some(id));
+            let content = core.pane_content_rect(Some(id)).unwrap();
+            (id, content.width, content.height)
+        };
+        assert!(host.attach_editor_window(id).unwrap());
+
+        let (ops, _) = host.dispatch_window_render(id, width, height).unwrap();
+        assert!(ops.iter().any(|op| op.text.contains("a   b")), "{ops:?}");
+    }
+
+    #[test]
+    fn builtin_editor_renders_list_markers() {
+        let (host, core) = host_with("return {}");
+        host.load_plugin(
+            "builtin/editor.luau",
+            include_str!("../plugins/editor.luau"),
+        )
+        .unwrap();
+        core.borrow_mut().set_option("list", "on");
+
+        let mut buffer = Buffer::empty();
+        buffer.insert_str("a b\tc ");
+        let (id, width, height) = {
+            let mut core = core.borrow_mut();
+            let id = core.open_editor_window(buffer, SplitDirection::Horizontal, true);
+            core.switch_document(Some(id));
+            let content = core.pane_content_rect(Some(id)).unwrap();
+            (id, content.width, content.height)
+        };
+        assert!(host.attach_editor_window(id).unwrap());
+
+        let (ops, _) = host.dispatch_window_render(id, width, height).unwrap();
+        assert!(ops.iter().any(|op| op.text == "·"), "{ops:?}");
+        assert!(ops.iter().any(|op| op.text == "→"), "{ops:?}");
+        assert!(
+            ops.iter().any(|op| op.text == "·" && op.style.bg.is_some()),
+            "{ops:?}"
+        );
+    }
 }

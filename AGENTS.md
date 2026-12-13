@@ -30,7 +30,12 @@ Cold builds need a C++ compiler because `mlua` builds Luau from source.
 ## DScript vs Luau
 
 - DScript is Dao's tiny command language (Ctrl+P prompt and `~/.daorc`), not Lua. It lives in `src/script/` (lexer → parser → interpreter).
-- Adding a DScript command means: dispatch arm in `src/script/interp.rs`, errors carrying the statement line, tests in `src/script/mod.rs`, and updating both the `HELP` constant in `interp.rs` and the README command list.
+- Adding a DScript command means: dispatch arm in `src/script/interp.rs`, errors carrying the statement line, tests in `src/script/mod.rs`, and updating the `COMMANDS` array, `HELP` constant, and README command list.
+- The prompt keeps session history in `Core::prompt_history`; `Tab` completes from `script::COMMANDS` or the filesystem. Keep `COMMANDS` in sync with dispatch.
+- Split panes carry relative weights in `src/windows.rs`; `resize_between`/`resize_focused`/`equalize` back mouse separator drags and `Ctrl+W +/-/</>`.
+- `set list on` is rendered by the built-in editor plugin (`src/plugins/editor.luau`), which draws `·` for spaces, `→` for tabs, and trailing-space highlighting.
+- `Tab` inserts a literal `\t`. The editor plugin expands tabs to `tab_width` display columns; the free `core::display_col`/`char_index_at_col` helpers provide the same mapping for horizontal scroll and hit-testing.
+- `Ctrl+Left`/`Ctrl+Right` use `Core` word motions (`is_word_boundary` handles snake_case/camelCase) and matching-bracket jumps.
 - `open`/`split`/`vsplit`/`new`/`vnew` create tiled panes with per-pane documents and focus them; `close` refuses dirty panes (`close!` forces), and `only`/`wincmd`/`window*`/`save_all`/`focus_editor` manage the layout.
 - The Luau plugin API is the `dao` table built in `src/plugin/api.rs`. Plugin errors are not printed to the terminal; they go to `$DAO_LOG` (default: system temp `dao.log`). Use `dao.log(...)` for debugging.
 

@@ -34,6 +34,13 @@ commands and startup configuration.
   plugin-overridable, with clickable gutter markers.
 - **Smart editing** — keeps indentation on Enter and auto-closes `()`, `[]`,
   `{}`, and `""` (both optional).
+- **List mode** — `set list on` shows faint dots for spaces, arrows for tabs,
+  and highlights trailing whitespace.
+- **Real tabs** — `Tab` inserts a literal tab; tabs render expanded to the next
+  `tab_width` stop, with cursor, selection, search, and mouse hit-testing
+  mapped through the same display columns.
+- **Smart word motion** — `Ctrl+Left` / `Ctrl+Right` move across
+  snake_case/camelCase identifiers and jump between matching brackets.
 - **Mouse support** — click to place the cursor, scroll wheel to move the view.
 - **DScript** — command prompt (`Ctrl+P` / `Alt+X`) plus auto-run `~/.daorc`.
 - **Luau plugins** — hook into rendering, input, selection, and automation.
@@ -73,7 +80,8 @@ dao                     # start with an empty buffer
 | Key | Action |
 | --- | --- |
 | Arrows / Home / End / PgUp / PgDn | Move the cursor |
-| Enter / Tab | New line / indent |
+| Ctrl+Left / Ctrl+Right | Move by identifier boundary / matching bracket |
+| Enter / Tab | New line / insert a tab |
 | Backspace / Delete | Delete text |
 | Ctrl+A | Select all |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
@@ -89,6 +97,9 @@ dao                     # start with an empty buffer
 | Ctrl+W w | Next split |
 | Ctrl+W c | Close focused split |
 | Ctrl+W o | Close other splits |
+| Ctrl+W +/- | Resize split height |
+| Ctrl+W </> | Resize split width |
+| Ctrl+W = | Equalize splits |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous split |
 | Ctrl+P or Alt+X | Open the DScript prompt |
 | Esc | Collapse extra cursors |
@@ -109,7 +120,8 @@ the fallback.
 
 > [!TIP]
 > Press `Ctrl+P` and run `goto 10 4` to jump to line 10, column 4. Type `help`
-> for the full command list.
+> for the full command list. In the prompt, `Up` / `Down` browse previous
+> commands and `Tab` completes command names or file paths.
 
 ### DScript
 
@@ -117,7 +129,7 @@ A tiny, fast language for commands and `~/.daorc`:
 
 ```text
 # ~/.daorc
-set tab_width 2
+set tab_width 2      # display tabs every 2 columns (Tab inserts a real tab)
 let project = "~/src/app"
 echo "ready: " + $project
 ```
@@ -160,9 +172,10 @@ save_all            # save every dirty document
 
 Splits are tiled, not floating: they share the screen like Vim windows, have no
 title bar, reserve a status line when more than one pane is visible, and use a
-single separator column between vertical splits. Every editor split carries its
-own document, cursor/selection state, undo history, search, and folding state.
-`open` focuses an existing split instead of opening the same path twice.
+single separator column between vertical splits. Drag a vertical separator with
+the mouse, or use `Ctrl+W +/-/</>`, to resize panes. Every editor split carries
+its own document, cursor/selection state, undo history, search, and folding
+state. `open` focuses an existing split instead of opening the same path twice.
 
 History and search:
 
@@ -176,6 +189,7 @@ replace foo bar     # replace every occurrence
 clear_search
 set auto_indent off
 set auto_close off
+set list on           # show dots for spaces, arrows for tabs, highlight trailing
 ```
 
 Multi-cursor, lines, and folding:

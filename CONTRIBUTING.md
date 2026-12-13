@@ -50,9 +50,10 @@ cargo build --release
 ## Adding a DScript command
 
 1. Add a match arm in `src/script/interp.rs` (`dispatch`).
-2. Return a `ScriptError` with the statement's `line` on invalid input.
-3. Add a unit test in `src/script/mod.rs` covering success and failure.
-4. Update the command list in the README and the `help` text.
+2. Add the name to the `COMMANDS` array (prompt completion) and update `HELP`.
+3. Return a `ScriptError` with the statement's `line` on invalid input.
+4. Add a unit test in `src/script/mod.rs` covering success and failure.
+5. Update the command list in the README.
 
 Keep commands small and predictable. Prefer clear errors over silent no-ops.
 

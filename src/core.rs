@@ -89,6 +89,10 @@ pub struct Prompt {
     pub cursor: usize,
     /// Last execution error, shown inline until the user edits the input.
     pub error: Option<String>,
+    /// Position while browsing command history; `None` means a fresh line.
+    pub history_index: Option<usize>,
+    /// Line stashed while browsing history, restored when returning to the end.
+    pub history_stash: Option<String>,
 }
 
 impl Prompt {
@@ -97,16 +101,26 @@ impl Prompt {
             input: String::new(),
             cursor: 0,
             error: None,
+            history_index: None,
+            history_stash: None,
         }
     }
 
+    /// Stop browsing history after the user edits the line.
+    pub fn stop_history(&mut self) {
+        self.history_index = None;
+        self.history_stash = None;
+    }
+
     pub fn insert_char(&mut self, c: char) {
+        self.stop_history();
         let byte = char_to_byte(&self.input, self.cursor);
         self.input.insert(byte, c);
         self.cursor += 1;
     }
 
     pub fn backspace(&mut self) {
+        self.stop_history();
         if self.cursor > 0 {
             let start = char_to_byte(&self.input, self.cursor - 1);
             let end = char_to_byte(&self.input, self.cursor);
@@ -116,6 +130,7 @@ impl Prompt {
     }
 
     pub fn delete(&mut self) {
+        self.stop_history();
         let len = self.input.chars().count();
         if self.cursor < len {
             let start = char_to_byte(&self.input, self.cursor);
@@ -143,6 +158,7 @@ impl Prompt {
     }
 
     pub fn clear(&mut self) {
+        self.stop_history();
         self.input.clear();
         self.cursor = 0;
     }
@@ -159,6 +175,8 @@ pub struct Core {
     pub status: Option<Status>,
     /// Active command prompt, if the user is entering a DScript command.
     pub prompt: Option<Prompt>,
+    /// Previously executed DScript commands from the prompt.
+    pub prompt_history: Vec<String>,
     /// Editor options set via DScript (`set <name> <value>`).
     pub options: HashMap<String, String>,
     /// DScript variables (persist across prompt invocations and `.daorc`).
@@ -206,6 +224,7 @@ impl Core {
         options.insert("auto_indent".to_string(), "on".to_string());
         options.insert("auto_close".to_string(), "on".to_string());
         options.insert("folding".to_string(), "off".to_string());
+        options.insert("list".to_string(), "off".to_string());
         let saved_lines = buffer.snapshot_lines();
         Core {
             buffer,
@@ -213,6 +232,7 @@ impl Core {
             hscroll: 0,
             status: None,
             prompt: None,
+            prompt_history: Vec::new(),
             options,
             vars: HashMap::new(),
             cursors: vec![Cursor::collapsed(0, 0)],
@@ -1225,8 +1245,8 @@ impl Core {
     /// Insert indentation at every cursor.
     pub fn edit_tab(&mut self) {
         self.status = None;
-        let insert = " ".repeat(self.tab_width());
-        let cursor_offset = insert.chars().count();
+        let insert = "\t";
+        let cursor_offset = 1;
         let mut edits = Vec::with_capacity(self.cursors.len());
 
         for (index, cur) in self.cursors.iter().enumerate() {
@@ -1237,7 +1257,7 @@ impl Core {
                 index,
                 start,
                 end,
-                insert: insert.clone(),
+                insert: insert.to_string(),
                 cursor_offset,
             });
         }
@@ -1336,6 +1356,8 @@ impl Core {
     ) -> (usize, usize) {
         let last = self.buffer.line_count().saturating_sub(1);
         match code {
+            KeyCode::Left if ctrl => self.word_or_bracket_left(row, col),
+            KeyCode::Right if ctrl => self.word_or_bracket_right(row, col),
             KeyCode::Left => {
                 if col > 0 {
                     (row, col - 1)
@@ -1384,6 +1406,109 @@ impl Core {
                 (r, col.min(self.buffer.line_len(r)))
             }
             _ => (row, col),
+        }
+    }
+
+    /// All buffer characters with `\n` between lines.
+    fn buffer_chars(&self) -> Vec<char> {
+        let mut chars = Vec::new();
+        for (index, line) in self.buffer.lines().iter().enumerate() {
+            if index > 0 {
+                chars.push('\n');
+            }
+            chars.extend(line.chars());
+        }
+        chars
+    }
+
+    fn word_or_bracket_right(&self, row: usize, col: usize) -> (usize, usize) {
+        self.matching_bracket(row, col, true)
+            .unwrap_or_else(|| self.next_word(row, col))
+    }
+
+    fn word_or_bracket_left(&self, row: usize, col: usize) -> (usize, usize) {
+        self.matching_bracket(row, col, false)
+            .unwrap_or_else(|| self.previous_word(row, col))
+    }
+
+    fn next_word(&self, row: usize, col: usize) -> (usize, usize) {
+        let chars = self.buffer_chars();
+        if chars.is_empty() {
+            return (row, col);
+        }
+        let start = self.flat_offset((row, col)).min(chars.len() - 1);
+        for index in start + 1..chars.len() {
+            if is_word_boundary(chars[index - 1], chars[index]) {
+                return self.position_at_flat(index);
+            }
+        }
+        let last = chars.len() - 1;
+        self.position_at_flat(last)
+    }
+
+    fn previous_word(&self, row: usize, col: usize) -> (usize, usize) {
+        let chars = self.buffer_chars();
+        if chars.is_empty() {
+            return (row, col);
+        }
+        let start = self.flat_offset((row, col)).min(chars.len() - 1);
+        for index in (1..start).rev() {
+            if is_word_boundary(chars[index - 1], chars[index]) {
+                return self.position_at_flat(index);
+            }
+        }
+        (0, 0)
+    }
+
+    /// Match the bracket at (or just before) the cursor. Only jumps when the
+    /// cursor is actually on a bracket.
+    fn matching_bracket(&self, row: usize, col: usize, forward: bool) -> Option<(usize, usize)> {
+        let chars = self.buffer_chars();
+        if chars.is_empty() {
+            return None;
+        }
+        let flat = self.flat_offset((row, col)).min(chars.len() - 1);
+
+        if forward {
+            let open = chars[flat];
+            if !is_open_bracket(open) {
+                return None;
+            }
+            let close = matching_close(open)?;
+            let mut depth = 0;
+            for index in flat..chars.len() {
+                if chars[index] == open {
+                    depth += 1;
+                } else if chars[index] == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(self.position_at_flat(index));
+                    }
+                }
+            }
+            None
+        } else {
+            let index = if flat > 0 && is_close_bracket(chars[flat - 1]) {
+                flat - 1
+            } else if is_close_bracket(chars[flat]) {
+                flat
+            } else {
+                return None;
+            };
+            let close = chars[index];
+            let open = matching_open(close)?;
+            let mut depth = 0;
+            for index in (0..=index).rev() {
+                if chars[index] == close {
+                    depth += 1;
+                } else if chars[index] == open {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(self.position_at_flat(index));
+                    }
+                }
+            }
+            None
         }
     }
 
@@ -1446,10 +1571,15 @@ impl Core {
 
         let view_width = text_width(self.view_width, self.buffer.line_count()) as usize;
         if view_width > 0 {
-            if self.buffer.col < self.hscroll {
+            let tab_width = self.tab_width();
+            let line = self.buffer.line_or_empty(self.buffer.row);
+            let cursor_display = display_col(line, self.buffer.col, tab_width);
+            let hscroll_display = display_col(line, self.hscroll, tab_width);
+            if cursor_display < hscroll_display {
                 self.hscroll = self.buffer.col;
-            } else if self.buffer.col >= self.hscroll + view_width {
-                self.hscroll = self.buffer.col + 1 - view_width;
+            } else if cursor_display >= hscroll_display + view_width {
+                let target = cursor_display + 1 - view_width;
+                self.hscroll = char_index_at_col(line, target, tab_width).min(self.buffer.col);
             }
         }
     }
@@ -1499,6 +1629,39 @@ pub fn text_width(full_width: u16, line_count: usize) -> u16 {
     full_width.saturating_sub(gutter_width(line_count) + 1)
 }
 
+/// Display column of a character index, expanding tabs to `tab_width`.
+pub fn display_col(line: &str, char_index: usize, tab_width: usize) -> usize {
+    let mut column = 0;
+    for (index, c) in line.chars().enumerate() {
+        if index >= char_index {
+            break;
+        }
+        if c == '\t' {
+            column += tab_width - (column % tab_width);
+        } else {
+            column += 1;
+        }
+    }
+    column
+}
+
+/// Character index at (or before) a display column, expanding tabs.
+pub fn char_index_at_col(line: &str, target: usize, tab_width: usize) -> usize {
+    let mut column = 0;
+    for (index, c) in line.chars().enumerate() {
+        let width = if c == '\t' {
+            tab_width - (column % tab_width)
+        } else {
+            1
+        };
+        if target < column + width {
+            return index;
+        }
+        column += width;
+    }
+    line.chars().count()
+}
+
 /// Convert a character index into a byte index within `s`.
 fn char_to_byte(s: &str, char_idx: usize) -> usize {
     s.char_indices()
@@ -1515,6 +1678,54 @@ fn char_class(c: char) -> u8 {
         1
     } else {
         2
+    }
+}
+
+/// Whether a word motion should stop between `prev` and `cur`. Handles
+/// whitespace, punctuation, snake_case, and camelCase boundaries.
+fn is_word_boundary(prev: char, cur: char) -> bool {
+    if prev == '_' || cur == '_' {
+        return true;
+    }
+    let prev_class = char_class(prev);
+    let cur_class = char_class(cur);
+    if prev_class != cur_class {
+        return true;
+    }
+    if prev_class == 1 {
+        if prev.is_lowercase() && cur.is_uppercase() {
+            return true;
+        }
+        if prev.is_ascii_digit() != cur.is_ascii_digit() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_open_bracket(c: char) -> bool {
+    matches!(c, '(' | '[' | '{')
+}
+
+fn is_close_bracket(c: char) -> bool {
+    matches!(c, ')' | ']' | '}')
+}
+
+fn matching_close(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    }
+}
+
+fn matching_open(close: char) -> Option<char> {
+    match close {
+        ')' => Some('('),
+        ']' => Some('['),
+        '}' => Some('{'),
+        _ => None,
     }
 }
 
@@ -1799,6 +2010,48 @@ mod tests {
         core.set_cursor(0, 0);
         assert!(!core.move_lines_up());
         assert_eq!(core.buffer.lines(), &["one", "two"]);
+    }
+
+    #[test]
+    fn ctrl_word_motion_handles_snake_and_camel_case() {
+        let mut core = core_with("fooBar baz_qux");
+        core.set_cursor(0, 0);
+        core.move_cursors(KeyCode::Right, true);
+        assert_eq!((core.buffer.row, core.buffer.col), (0, 3));
+        core.move_cursors(KeyCode::Right, true);
+        assert_eq!((core.buffer.row, core.buffer.col), (0, 6));
+        core.move_cursors(KeyCode::Right, true);
+        assert_eq!((core.buffer.row, core.buffer.col), (0, 7));
+        core.move_cursors(KeyCode::Left, true);
+        assert_eq!((core.buffer.row, core.buffer.col), (0, 6));
+        core.move_cursors(KeyCode::Left, true);
+        assert_eq!((core.buffer.row, core.buffer.col), (0, 3));
+    }
+
+    #[test]
+    fn tab_inserts_a_literal_tab() {
+        let mut core = core_with("");
+        core.edit_tab();
+        assert_eq!(core.buffer.line(0), "\t");
+    }
+
+    #[test]
+    fn display_columns_expand_tabs_to_tab_stops() {
+        assert_eq!(display_col("a\tb", 2, 4), 4);
+        assert_eq!(char_index_at_col("a\tb", 4, 4), 2);
+        assert_eq!(display_col("ab\tc", 3, 4), 4);
+        assert_eq!(char_index_at_col("ab\tc", 4, 4), 3);
+    }
+
+    #[test]
+    fn ctrl_arrow_jumps_between_matching_brackets() {
+        let mut core = core_with("(abc)");
+        core.set_cursor(0, 0);
+        core.move_cursors(KeyCode::Right, true);
+        assert_eq!((core.buffer.row, core.buffer.col), (0, 4));
+        core.set_cursor(0, 4);
+        core.move_cursors(KeyCode::Left, true);
+        assert_eq!((core.buffer.row, core.buffer.col), (0, 0));
     }
 
     #[test]

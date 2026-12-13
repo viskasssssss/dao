@@ -37,8 +37,12 @@ enum LayoutNode {
     Split {
         direction: SplitDirection,
         children: Vec<LayoutNode>,
+        /// Relative sizes for each child. 100 is one base unit.
+        weights: Vec<u32>,
     },
 }
+
+const BASE_WEIGHT: u32 = 100;
 
 #[derive(Clone, Debug)]
 pub struct Window {
@@ -111,6 +115,7 @@ impl WindowManager {
                 *node = LayoutNode::Split {
                     direction,
                     children,
+                    weights: vec![BASE_WEIGHT, BASE_WEIGHT],
                 };
                 true
             }
@@ -118,6 +123,7 @@ impl WindowManager {
             LayoutNode::Split {
                 direction: own,
                 children,
+                weights,
             } => {
                 if *own == direction {
                     if let Some(index) = children
@@ -126,6 +132,7 @@ impl WindowManager {
                     {
                         let index = if before { index } else { index + 1 };
                         children.insert(index, LayoutNode::Leaf(new));
+                        weights.insert(index, BASE_WEIGHT);
                         return true;
                     }
                 }
@@ -149,6 +156,7 @@ impl WindowManager {
             self.layout = LayoutNode::Split {
                 direction,
                 children: vec![LayoutNode::Leaf(None), LayoutNode::Leaf(Some(id))],
+                weights: vec![BASE_WEIGHT, BASE_WEIGHT],
             };
         }
         self.windows.push(Window { id, title });
@@ -268,6 +276,197 @@ impl WindowManager {
             false
         }
     }
+
+    fn find_path(node: &LayoutNode, target: Option<u32>, path: &mut Vec<usize>) -> bool {
+        match node {
+            LayoutNode::Leaf(id) => *id == target,
+            LayoutNode::Split { children, .. } => {
+                for (index, child) in children.iter().enumerate() {
+                    path.push(index);
+                    if Self::find_path(child, target, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
+                false
+            }
+        }
+    }
+
+    fn path_to(&self, target: Option<u32>) -> Option<Vec<usize>> {
+        let mut path = Vec::new();
+        if Self::find_path(&self.layout, target, &mut path) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    fn split_rect_at_path(&self, area: Rect, path: &[usize]) -> Option<Rect> {
+        let mut node = &self.layout;
+        let mut rect = area;
+        for &index in path {
+            match node {
+                LayoutNode::Split {
+                    direction,
+                    children,
+                    weights,
+                } => {
+                    let rects = child_rects(*direction, rect, weights);
+                    rect = *rects.get(index)?;
+                    node = children.get(index)?;
+                }
+                LayoutNode::Leaf(_) => return None,
+            }
+        }
+        Some(rect)
+    }
+
+    fn split_mut_at_path(&mut self, path: &[usize]) -> Option<&mut LayoutNode> {
+        let mut node = &mut self.layout;
+        for &index in path {
+            node = match node {
+                LayoutNode::Split { children, .. } => children.get_mut(index)?,
+                LayoutNode::Leaf(_) => return None,
+            };
+        }
+        Some(node)
+    }
+
+    fn adjust_weight(
+        &mut self,
+        area: Rect,
+        split_path: &[usize],
+        child_index: usize,
+        delta_cells: i32,
+    ) -> bool {
+        let Some(rect) = self.split_rect_at_path(area, split_path) else {
+            return false;
+        };
+        let Some(node) = self.split_mut_at_path(split_path) else {
+            return false;
+        };
+        let LayoutNode::Split {
+            direction,
+            children,
+            weights,
+        } = node
+        else {
+            return false;
+        };
+        if child_index >= weights.len() {
+            return false;
+        }
+
+        let separators = children.len().saturating_sub(1) as u16;
+        let available = match direction {
+            SplitDirection::Horizontal => rect.height,
+            SplitDirection::Vertical => rect.width.saturating_sub(separators),
+        }
+        .max(1);
+        let total_weight: u64 = weights.iter().map(|weight| u64::from(*weight)).sum();
+        let step = ((delta_cells.unsigned_abs() as u64 * total_weight) / u64::from(available))
+            .max(1) as u32;
+
+        if delta_cells >= 0 {
+            weights[child_index] = weights[child_index].saturating_add(step);
+        } else {
+            weights[child_index] = weights[child_index].saturating_sub(step).max(1);
+        }
+        true
+    }
+
+    fn resize_between(
+        &mut self,
+        area: Rect,
+        left: Option<u32>,
+        right: Option<u32>,
+        delta_cells: i32,
+    ) -> bool {
+        let Some(left_path) = self.path_to(left) else {
+            return false;
+        };
+        let Some(right_path) = self.path_to(right) else {
+            return false;
+        };
+        let common = common_prefix_len(&left_path, &right_path);
+        if common >= left_path.len() || common >= right_path.len() {
+            return false;
+        }
+        let split_path = left_path[..common].to_vec();
+        let left_index = left_path[common];
+        let right_index = right_path[common];
+
+        let Some(rect) = self.split_rect_at_path(area, &split_path) else {
+            return false;
+        };
+        let Some(node) = self.split_mut_at_path(&split_path) else {
+            return false;
+        };
+        let LayoutNode::Split {
+            direction,
+            children,
+            weights,
+        } = node
+        else {
+            return false;
+        };
+        if *direction != SplitDirection::Vertical
+            || left_index >= weights.len()
+            || right_index >= weights.len()
+        {
+            return false;
+        }
+
+        let separators = children.len().saturating_sub(1) as u16;
+        let available = rect.width.saturating_sub(separators).max(1);
+        let total_weight: u64 = weights.iter().map(|weight| u64::from(*weight)).sum();
+        let step = ((delta_cells.unsigned_abs() as u64 * total_weight) / u64::from(available))
+            .max(1) as u32;
+
+        if delta_cells >= 0 {
+            weights[left_index] = weights[left_index].saturating_add(step);
+            weights[right_index] = weights[right_index].saturating_sub(step).max(1);
+        } else {
+            weights[left_index] = weights[left_index].saturating_sub(step).max(1);
+            weights[right_index] = weights[right_index].saturating_add(step);
+        }
+        true
+    }
+
+    fn resize_focused(&mut self, area: Rect, axis: SplitDirection, delta_cells: i32) -> bool {
+        let Some(path) = self.path_to(self.focused) else {
+            return false;
+        };
+        let mut node = &self.layout;
+        let mut split_path = Vec::new();
+        let mut best: Option<(Vec<usize>, usize)> = None;
+        for &index in &path {
+            match node {
+                LayoutNode::Split {
+                    direction,
+                    children,
+                    ..
+                } => {
+                    if *direction == axis {
+                        best = Some((split_path.clone(), index));
+                    }
+                    node = &children[index];
+                    split_path.push(index);
+                }
+                LayoutNode::Leaf(_) => break,
+            }
+        }
+
+        let Some((split_path, child_index)) = best else {
+            return false;
+        };
+        self.adjust_weight(area, &split_path, child_index, delta_cells)
+    }
+
+    fn equalize(&mut self) {
+        equalize_node(&mut self.layout);
+    }
 }
 
 impl Default for WindowManager {
@@ -303,14 +502,18 @@ fn remove_leaf(node: LayoutNode, target: Option<u32>) -> (Option<LayoutNode>, bo
         LayoutNode::Split {
             direction,
             children,
+            weights,
         } => {
             let mut found = false;
             let mut new_children = Vec::new();
-            for child in children {
+            let mut new_weights = Vec::new();
+            for (index, child) in children.into_iter().enumerate() {
+                let weight = weights.get(index).copied().unwrap_or(BASE_WEIGHT);
                 let (child, removed) = remove_leaf(child, target);
                 found |= removed;
                 if let Some(child) = child {
                     new_children.push(child);
+                    new_weights.push(weight);
                 }
             }
             if !found {
@@ -318,6 +521,7 @@ fn remove_leaf(node: LayoutNode, target: Option<u32>) -> (Option<LayoutNode>, bo
                     Some(LayoutNode::Split {
                         direction,
                         children: new_children,
+                        weights: new_weights,
                     }),
                     false,
                 );
@@ -329,6 +533,7 @@ fn remove_leaf(node: LayoutNode, target: Option<u32>) -> (Option<LayoutNode>, bo
                     Some(LayoutNode::Split {
                         direction,
                         children: new_children,
+                        weights: new_weights,
                     }),
                     true,
                 ),
@@ -357,49 +562,101 @@ fn layout_node(node: &LayoutNode, rect: Rect, multi: bool, out: &mut WindowLayou
             });
         }
         LayoutNode::Split {
-            direction: SplitDirection::Horizontal,
+            direction,
             children,
+            weights,
         } => {
-            let heights = distribute(rect.height, children.len());
-            let mut y = rect.y;
-            for (child, height) in children.iter().zip(heights) {
-                layout_node(child, Rect::new(rect.x, y, rect.width, height), multi, out);
-                y = y.saturating_add(height);
-            }
-        }
-        LayoutNode::Split {
-            direction: SplitDirection::Vertical,
-            children,
-        } => {
-            let separators = children.len().saturating_sub(1) as u16;
-            let widths = distribute(rect.width.saturating_sub(separators), children.len());
-            let mut x = rect.x;
-            for (index, (child, width)) in children.iter().zip(widths).enumerate() {
-                layout_node(child, Rect::new(x, rect.y, width, rect.height), multi, out);
-                x = x.saturating_add(width);
-                if index + 1 < children.len() {
-                    out.separators.push(Rect::new(x, rect.y, 1, rect.height));
-                    x = x.saturating_add(1);
+            let rects = child_rects(*direction, rect, weights);
+            for (index, (child, child_rect)) in children.iter().zip(rects.iter()).enumerate() {
+                layout_node(child, *child_rect, multi, out);
+                if *direction == SplitDirection::Vertical && index + 1 < children.len() {
+                    out.separators.push(Rect::new(
+                        child_rect.x + child_rect.width,
+                        rect.y,
+                        1,
+                        rect.height,
+                    ));
                 }
             }
         }
     }
 }
 
-fn distribute(total: u16, count: usize) -> Vec<u16> {
+fn child_rects(direction: SplitDirection, rect: Rect, weights: &[u32]) -> Vec<Rect> {
+    match direction {
+        SplitDirection::Horizontal => {
+            let heights = distribute_weighted(rect.height, weights);
+            let mut y = rect.y;
+            heights
+                .into_iter()
+                .map(|height| {
+                    let child = Rect::new(rect.x, y, rect.width, height);
+                    y = y.saturating_add(height);
+                    child
+                })
+                .collect()
+        }
+        SplitDirection::Vertical => {
+            let separators = weights.len().saturating_sub(1) as u16;
+            let widths = distribute_weighted(rect.width.saturating_sub(separators), weights);
+            let mut x = rect.x;
+            widths
+                .into_iter()
+                .map(|width| {
+                    let child = Rect::new(x, rect.y, width, rect.height);
+                    x = x.saturating_add(width).saturating_add(1);
+                    child
+                })
+                .collect()
+        }
+    }
+}
+
+fn distribute_weighted(total: u16, weights: &[u32]) -> Vec<u16> {
+    let count = weights.len();
     if count == 0 {
         return Vec::new();
     }
-    let count16 = count as u16;
-    let base = total / count16;
-    let mut sizes = vec![base; count];
-    let remainder = total % count16;
-    if remainder > 0 {
-        if let Some(last) = sizes.last_mut() {
-            *last += remainder;
-        }
+    if total <= count as u16 {
+        return (0..count)
+            .map(|index| u16::from((index as u16) < total))
+            .collect();
+    }
+
+    let base_total = u32::from(total - count as u16);
+    let weight_sum: u32 = weights.iter().copied().sum::<u32>().max(1);
+    let mut sizes: Vec<u16> = weights
+        .iter()
+        .map(|weight| {
+            let share = base_total * weight / weight_sum;
+            1 + share.min(u32::from(u16::MAX - 1)) as u16
+        })
+        .collect();
+    let used: u32 = sizes.iter().map(|size| u32::from(*size)).sum();
+    let remainder = u32::from(total).saturating_sub(used);
+    if let Some(last) = sizes.last_mut() {
+        *last = last.saturating_add(remainder as u16);
     }
     sizes
+}
+
+fn common_prefix_len(left: &[usize], right: &[usize]) -> usize {
+    left.iter()
+        .zip(right.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+fn equalize_node(node: &mut LayoutNode) {
+    if let LayoutNode::Split {
+        children, weights, ..
+    } = node
+    {
+        for child in children.iter_mut() {
+            equalize_node(child);
+        }
+        *weights = vec![BASE_WEIGHT; children.len()];
+    }
 }
 
 fn contains(rect: Rect, x: u16, y: u16) -> bool {
@@ -526,6 +783,39 @@ impl Core {
             self.update_view_size();
         }
         changed
+    }
+
+    /// Resize the boundary between two adjacent panes by `delta_cells`.
+    pub fn resize_between(
+        &mut self,
+        left: Option<u32>,
+        right: Option<u32>,
+        delta_cells: i32,
+    ) -> bool {
+        let changed = self
+            .windows
+            .resize_between(self.text_area(), left, right, delta_cells);
+        if changed {
+            self.update_view_size();
+        }
+        changed
+    }
+
+    /// Resize the focused pane along `axis` (`Horizontal` = height,
+    /// `Vertical` = width).
+    pub fn resize_focused(&mut self, axis: SplitDirection, delta_cells: i32) -> bool {
+        let changed = self
+            .windows
+            .resize_focused(self.text_area(), axis, delta_cells);
+        if changed {
+            self.update_view_size();
+        }
+        changed
+    }
+
+    pub fn equalize_windows(&mut self) {
+        self.windows.equalize();
+        self.update_view_size();
     }
 
     pub fn focused_window_id(&self) -> Option<u32> {
@@ -711,5 +1001,27 @@ mod tests {
         core.focus_editor();
         assert_eq!(core.focused_window_id(), None);
         assert_eq!(core.panes().panes.len(), 2);
+    }
+
+    #[test]
+    fn resizing_vertical_split_changes_pane_widths() {
+        let mut core = core();
+        let left = core.create_window("L".to_string(), SplitDirection::Vertical, true);
+        let before = core.pane_content_rect(Some(left)).unwrap().width;
+        assert!(core.resize_between(Some(left), None, 5));
+        let after = core.pane_content_rect(Some(left)).unwrap().width;
+        assert!(after > before, "before={before} after={after}");
+        core.equalize_windows();
+        assert_eq!(core.pane_content_rect(Some(left)).unwrap().width, before);
+    }
+
+    #[test]
+    fn resizing_focused_pane_changes_height() {
+        let mut core = core();
+        let id = core.create_window("T".to_string(), SplitDirection::Horizontal, true);
+        let before = core.pane_content_rect(Some(id)).unwrap().height;
+        assert!(core.resize_focused(SplitDirection::Horizontal, 5));
+        let after = core.pane_content_rect(Some(id)).unwrap().height;
+        assert!(after > before, "before={before} after={after}");
     }
 }

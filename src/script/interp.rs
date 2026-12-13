@@ -8,6 +8,60 @@ use crate::windows::{SplitDirection, WindowDirection};
 
 const HELP: &str = "commands: echo set goto insert newline backspace delete open split vsplit new vnew save save_all quit close close! only wincmd windows window_next window_prev window focus_editor scroll clear source select select_all select_word select_line clear_selection copy cut paste undo redo find find_next find_prev replace clear_search cursor_add cursor_next cursor_clear duplicate_line move_line_up move_line_down fold_toggle help";
 
+/// Every command name accepted by the interpreter, for prompt completion.
+pub const COMMANDS: &[&str] = &[
+    "echo",
+    "set",
+    "goto",
+    "insert",
+    "newline",
+    "backspace",
+    "delete",
+    "open",
+    "split",
+    "vsplit",
+    "new",
+    "vnew",
+    "save",
+    "save_all",
+    "quit",
+    "close",
+    "close!",
+    "only",
+    "wincmd",
+    "windows",
+    "window_next",
+    "window_prev",
+    "window",
+    "focus_editor",
+    "scroll",
+    "clear",
+    "source",
+    "select",
+    "select_all",
+    "select_word",
+    "select_line",
+    "clear_selection",
+    "copy",
+    "cut",
+    "paste",
+    "undo",
+    "redo",
+    "find",
+    "find_next",
+    "find_prev",
+    "replace",
+    "clear_search",
+    "cursor_add",
+    "cursor_next",
+    "cursor_clear",
+    "duplicate_line",
+    "move_line_up",
+    "move_line_down",
+    "fold_toggle",
+    "help",
+];
+
 /// Execute a list of statements. `depth` guards against `source` loops.
 pub fn exec(stmts: &[Stmt], core: &mut Core, depth: usize) -> Result<(), ScriptError> {
     for stmt in stmts {
@@ -98,7 +152,7 @@ fn dispatch(
                         ))
                     }
                 },
-                "auto_indent" | "auto_close" | "folding" => {
+                "auto_indent" | "auto_close" | "folding" | "list" => {
                     let normalized = value.trim().to_ascii_lowercase();
                     if !matches!(
                         normalized.as_str(),
@@ -274,7 +328,7 @@ fn dispatch(
             if args.is_empty() {
                 return Err(ScriptError::new(
                     line,
-                    "usage: wincmd h|j|k|l|w|W|c|o|=|s|v",
+                    "usage: wincmd h|j|k|l|w|W|c|o|=|+| -|>|<|s|v",
                 ));
             }
             match args[0].as_str() {
@@ -329,10 +383,43 @@ fn dispatch(
                 "c" => dispatch("close", &[], line, core, depth)?,
                 "o" => dispatch("only", &[], line, core, depth)?,
                 "=" => {
+                    core.equalize_windows();
                     core.status = Some(Status {
                         text: "Windows are equal".to_string(),
                         is_error: false,
                     });
+                }
+                "+" => {
+                    if !core.resize_focused(SplitDirection::Horizontal, 1) {
+                        core.status = Some(Status {
+                            text: "No horizontal split to resize".to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+                "-" => {
+                    if !core.resize_focused(SplitDirection::Horizontal, -1) {
+                        core.status = Some(Status {
+                            text: "No horizontal split to resize".to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+                ">" => {
+                    if !core.resize_focused(SplitDirection::Vertical, 1) {
+                        core.status = Some(Status {
+                            text: "No vertical split to resize".to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+                "<" => {
+                    if !core.resize_focused(SplitDirection::Vertical, -1) {
+                        core.status = Some(Status {
+                            text: "No vertical split to resize".to_string(),
+                            is_error: true,
+                        });
+                    }
                 }
                 "s" => open_in_split(core, &[], line, SplitDirection::Horizontal)?,
                 "v" => open_in_split(core, &[], line, SplitDirection::Vertical)?,
